@@ -1,0 +1,117 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Address the HTTP server binds to.
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    /// Where recordings, snapshots and the database live.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    /// Admin password for the web UI / API.
+    pub admin_password: String,
+    /// ffmpeg binary used for ingest, remux and snapshots.
+    #[serde(default = "default_ffmpeg")]
+    pub ffmpeg_path: String,
+    /// Length of one recording segment in seconds.
+    #[serde(default = "default_segment_seconds")]
+    pub segment_seconds: u32,
+    /// How often the filesystem scanner indexes new segments (seconds).
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval_seconds: u64,
+    /// Default recording retention in days (per-camera override allowed).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: i64,
+    /// Global max total recording storage in GB; 0 = unlimited.
+    #[serde(default)]
+    pub max_storage_gb: u64,
+    /// Bearer-token lifetime in seconds.
+    #[serde(default = "default_token_ttl")]
+    pub token_ttl_seconds: i64,
+}
+
+fn default_listen() -> String {
+    "0.0.0.0:8080".into()
+}
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("./data")
+}
+fn default_ffmpeg() -> String {
+    "ffmpeg".into()
+}
+fn default_segment_seconds() -> u32 {
+    300
+}
+fn default_scan_interval() -> u64 {
+    10
+}
+fn default_retention_days() -> i64 {
+    7
+}
+fn default_token_ttl() -> i64 {
+    86_400
+}
+
+impl Config {
+    /// Load from `path`; if the file does not exist, use defaults (plus an
+    /// admin password from `RCAM_ADMIN_PASSWORD` or "admin").
+    pub fn load(path: &Path) -> Result<Config> {
+        let cfg: Config = if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading config {}", path.display()))?;
+            toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
+        } else {
+            tracing::warn!("no config at {}; using defaults", path.display());
+            toml::from_str(&format!(
+                "admin_password = \"{}\"",
+                std::env::var("RCAM_ADMIN_PASSWORD").unwrap_or_else(|_| "admin".into())
+            ))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(!self.admin_password.is_empty(), "admin_password must not be empty");
+        anyhow::ensure!(self.segment_seconds >= 5, "segment_seconds must be >= 5");
+        Ok(())
+    }
+
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.data_dir.join("recordings")
+    }
+
+    pub fn camera_dir(&self, camera_id: &str) -> PathBuf {
+        self.recordings_dir().join(camera_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_parse() {
+        let c: Config = toml::from_str("admin_password = \"x\"").unwrap();
+        assert_eq!(c.listen, "0.0.0.0:8080");
+        assert_eq!(c.segment_seconds, 300);
+        assert_eq!(c.retention_days, 7);
+        assert_eq!(c.max_storage_gb, 0);
+    }
+
+    #[test]
+    fn unknown_field_rejected() {
+        assert!(toml::from_str::<Config>("admin_password = \"x\"\nnope = 1").is_err());
+    }
+
+    #[test]
+    fn empty_password_rejected() {
+        let mut c: Config = toml::from_str("admin_password = \"x\"").unwrap();
+        c.admin_password.clear();
+        assert!(c.validate().is_err());
+    }
+}

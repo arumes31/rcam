@@ -1,0 +1,24 @@
+# rcam configuration
+listen = "0.0.0.0:8080"
+data_dir = "./data"
+
+# CHANGE THIS. Also settable via RCAM_ADMIN_PASSWORD env when no config file exists.
+admin_password = "admin"
+
+ffmpeg_path = "ffmpeg"
+
+# Recording segment length in seconds (clip truncation).
+segment_seconds = 300
+
+# How often finished segment files are indexed into the database.
+scan_interval_seconds = 10
+
+# Default recording retention; cameras can override individually.
+retention_days = 7
+
+# Global storage cap in GB for recordings (0 = unlimited).
+# Oldest unlocked recordings are deleted first when exceeded.
+max_storage_gb = 0
+
+# Login token lifetime in seconds.
+token_ttl_seconds = 86400

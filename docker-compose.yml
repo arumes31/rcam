@@ -1,0 +1,11 @@
+services:
+  rcam:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+      - ./docker/config.toml:/etc/rcam/config.toml:ro
+    environment:
+      RCAM_CONFIG: /etc/rcam/config.toml
+    restart: unless-stopped

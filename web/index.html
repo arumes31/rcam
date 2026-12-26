@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcam — Video Management</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="login-view" class="hidden">
+    <div class="login-box">
+      <h1>rcam</h1>
+      <p>Video Management System</p>
+      <form id="login-form">
+        <input type="password" id="password" placeholder="Admin password" required autofocus>
+        <button type="submit">Sign in</button>
+        <div id="login-error" class="error hidden"></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header>
+      <h1>rcam</h1>
+      <nav>
+        <button data-tab="live" class="tab active">Live</button>
+        <button data-tab="recordings" class="tab">Recordings</button>
+        <button data-tab="cameras" class="tab">Cameras</button>
+        <button data-tab="events" class="tab">Events</button>
+      </nav>
+      <button id="logout" title="Sign out">⏻</button>
+    </header>
+
+    <main>
+      <section id="tab-live" class="tab-panel">
+        <div id="live-grid" class="grid"></div>
+      </section>
+
+      <section id="tab-recordings" class="tab-panel hidden">
+        <div class="toolbar">
+          <select id="rec-camera"><option value="">All cameras</option></select>
+          <button id="rec-refresh">Refresh</button>
+        </div>
+        <table>
+          <thead><tr><th>Camera</th><th>Started (UTC)</th><th>Size</th><th></th></tr></thead>
+          <tbody id="rec-rows"></tbody>
+        </table>
+        <video id="rec-player" controls class="hidden"></video>
+      </section>
+
+      <section id="tab-cameras" class="tab-panel hidden">
+        <form id="cam-form" class="cam-form">
+          <input id="cam-name" placeholder="Name" required>
+          <input id="cam-url" placeholder="rtsp://user:pass@host:554/stream" required>
+          <button type="submit">Add camera</button>
+        </form>
+        <table>
+          <thead><tr><th>Name</th><th>URL</th><th>Recording</th><th></th></tr></thead>
+          <tbody id="cam-rows"></tbody>
+        </table>
+      </section>
+
+      <section id="tab-events" class="tab-panel hidden">
+        <table>
+          <thead><tr><th>Time (UTC)</th><th>Camera</th><th>Kind</th><th>Detail</th></tr></thead>
+          <tbody id="event-rows"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

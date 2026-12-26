@@ -1,0 +1,10 @@
+# Config used inside the Docker container (mounted by docker-compose.yml).
+listen = "0.0.0.0:8080"
+data_dir = "/data"
+admin_password = "admin"
+ffmpeg_path = "ffmpeg"
+segment_seconds = 300
+scan_interval_seconds = 10
+retention_days = 7
+max_storage_gb = 0
+token_ttl_seconds = 86400

@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,11 +11,28 @@ pub struct Camera {
     pub id: String,
     pub name: String,
     pub rtsp_url: String,
-    /// 1 = recording enabled.
+    /// Master recording switch. Combined with `schedule` to pick the mode.
     pub recording: bool,
     /// Per-camera retention override in days (None = global default).
     pub retention_days: Option<i64>,
+    /// 336 half-hour digits (Mon-first): 0 off, 1 continuous, 2 motion-triggered.
+    /// None/empty = legacy mode (continuous whenever `recording` is on).
+    pub schedule: Option<String>,
+    pub motion_enabled: bool,
+    /// 1..=100, higher = more sensitive.
+    pub motion_sensitivity: i64,
     pub created_at: String,
+}
+
+#[derive(Debug, Default)]
+pub struct CameraPatch<'a> {
+    pub name: Option<&'a str>,
+    pub rtsp_url: Option<&'a str>,
+    pub retention_days: Option<Option<i64>>,
+    /// Some(None) clears the schedule, Some(Some(s)) sets it.
+    pub schedule: Option<Option<&'a str>>,
+    pub motion_enabled: Option<bool>,
+    pub motion_sensitivity: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,8 +55,175 @@ pub struct Event {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    /// admin | site_admin | manager | spectator
+    pub role: String,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Permission {
+    pub camera_id: String,
+    pub privilege: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: i64,
+    pub recording_id: i64,
+    pub camera_id: String,
+    pub at_seconds: f64,
+    pub label: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuleTrigger {
+    /// Camera event kind (motion, camera_lost, camera_resumed, camera_enabled,
+    /// camera_disabled) or "webhook".
+    pub kind: String,
+    #[serde(default)]
+    pub camera_id: Option<String>,
+    /// Minimum seconds between firings of this trigger.
+    #[serde(default)]
+    pub min_interval: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuleAction {
+    #[serde(rename = "type")]
+    pub action_type: String,
+    #[serde(default)]
+    pub camera_id: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionRule {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    /// 0 = triggered, 1 = scheduled.
+    pub rule_type: i64,
+    pub triggers: Vec<RuleTrigger>,
+    pub actions: Vec<RuleAction>,
+    /// 336 digits (0/1). For triggered rules: active window (None = always).
+    /// For scheduled rules: required firing schedule.
+    pub schedule: Option<String>,
+    pub webhook_token: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub smtp_host: String,
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    /// none | starttls | tls
+    #[serde(default = "default_security")]
+    pub security: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub from_address: String,
+    #[serde(default)]
+    pub from_name: String,
+    #[serde(default)]
+    pub subject_prefix: String,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub attach_snapshot: bool,
+}
+
+impl Default for EmailSettings {
+    fn default() -> Self {
+        EmailSettings {
+            enabled: false,
+            smtp_host: String::new(),
+            smtp_port: 587,
+            security: "starttls".into(),
+            username: String::new(),
+            password: String::new(),
+            from_address: String::new(),
+            from_name: String::new(),
+            subject_prefix: String::new(),
+            recipients: Vec::new(),
+            attach_snapshot: true,
+        }
+    }
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_security() -> String {
+    "starttls".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PushSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// ntfy topic URL, e.g. https://ntfy.sh/my-rcam-topic
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Webhook {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRule {
+    pub event_kind: String,
+    pub enabled: bool,
+    /// Channel names: email, webhook, push.
+    pub channels: Vec<String>,
+    /// 0 = send immediately; >0 = combine events per camera/kind over this window.
+    pub min_interval: i64,
+    /// Mute schedule (336 digits 0/1, empty = always notify).
+    pub schedule: String,
+    pub subject: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemLog {
+    pub id: i64,
+    pub at: String,
+    pub username: String,
+    pub action: String,
+    pub detail: Option<String>,
+}
+
 pub fn open(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)
@@ -53,6 +237,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             rtsp_url TEXT NOT NULL,
             recording INTEGER NOT NULL DEFAULT 1,
             retention_days INTEGER,
+            schedule TEXT,
+            motion_enabled INTEGER NOT NULL DEFAULT 0,
+            motion_sensitivity INTEGER NOT NULL DEFAULT 50,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS recordings (
@@ -70,52 +257,148 @@ pub fn open(path: &Path) -> Result<Connection> {
             kind TEXT NOT NULL,
             detail TEXT,
             created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_camera ON events(camera_id, id);
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS camera_permissions (
+            user_id INTEGER NOT NULL,
+            camera_id TEXT NOT NULL,
+            privilege INTEGER NOT NULL,
+            PRIMARY KEY (user_id, camera_id)
+        );
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id INTEGER PRIMARY KEY,
+            recording_id INTEGER NOT NULL,
+            camera_id TEXT NOT NULL,
+            at_seconds REAL NOT NULL,
+            label TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bookmarks_rec ON bookmarks(recording_id);
+        CREATE TABLE IF NOT EXISTS action_rules (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            rule_type INTEGER NOT NULL DEFAULT 0,
+            triggers_json TEXT NOT NULL,
+            actions_json TEXT NOT NULL,
+            schedule TEXT,
+            webhook_token TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS notification_webhooks (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS notification_rules (
+            event_kind TEXT PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            channels TEXT NOT NULL DEFAULT 'email,webhook,push',
+            min_interval INTEGER NOT NULL DEFAULT 0,
+            schedule TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS system_logs (
+            id INTEGER PRIMARY KEY,
+            at TEXT NOT NULL,
+            username TEXT NOT NULL,
+            action TEXT NOT NULL,
+            detail TEXT
         );",
     )?;
+    // Migrate Phase 1 databases created before Phase 2 columns existed.
+    ensure_column(&conn, "cameras", "schedule", "TEXT")?;
+    ensure_column(&conn, "cameras", "motion_enabled", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        &conn,
+        "cameras",
+        "motion_sensitivity",
+        "INTEGER NOT NULL DEFAULT 50",
+    )?;
+    seed_notification_rules(&conn)?;
     Ok(conn)
 }
 
-fn now() -> String {
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|c| c == column);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))?;
+    }
+    Ok(())
+}
+
+fn seed_notification_rules(conn: &Connection) -> Result<()> {
+    for kind in [
+        "motion",
+        "camera_lost",
+        "camera_resumed",
+        "camera_enabled",
+        "camera_disabled",
+        "action_rule",
+    ] {
+        conn.execute(
+            "INSERT OR IGNORE INTO notification_rules (event_kind) VALUES (?1)",
+            params![kind],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 // ---- cameras ----
 
+const CAM_COLS: &str = "id, name, rtsp_url, recording, retention_days, schedule, motion_enabled, motion_sensitivity, created_at";
+
+fn row_to_camera(r: &rusqlite::Row) -> rusqlite::Result<Camera> {
+    Ok(Camera {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        rtsp_url: r.get(2)?,
+        recording: r.get::<_, i64>(3)? != 0,
+        retention_days: r.get(4)?,
+        schedule: r.get(5)?,
+        motion_enabled: r.get::<_, i64>(6)? != 0,
+        motion_sensitivity: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
 pub fn list_cameras(conn: &Connection) -> Result<Vec<Camera>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, rtsp_url, recording, retention_days, created_at
-         FROM cameras ORDER BY name",
-    )?;
+    let mut stmt = conn.prepare(&format!("SELECT {CAM_COLS} FROM cameras ORDER BY name"))?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok(Camera {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                rtsp_url: r.get(2)?,
-                recording: r.get::<_, i64>(3)? != 0,
-                retention_days: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        })?
+        .query_map([], row_to_camera)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
 pub fn get_camera(conn: &Connection, id: &str) -> Result<Option<Camera>> {
     conn.query_row(
-        "SELECT id, name, rtsp_url, recording, retention_days, created_at
-         FROM cameras WHERE id = ?1",
+        &format!("SELECT {CAM_COLS} FROM cameras WHERE id = ?1"),
         params![id],
-        |r| {
-            Ok(Camera {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                rtsp_url: r.get(2)?,
-                recording: r.get::<_, i64>(3)? != 0,
-                retention_days: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        },
+        row_to_camera,
     )
     .optional()
     .context("querying camera")
@@ -137,6 +420,8 @@ pub fn insert_camera(
 
 pub fn delete_camera(conn: &Connection, id: &str) -> Result<bool> {
     let n = conn.execute("DELETE FROM cameras WHERE id = ?1", params![id])?;
+    conn.execute("DELETE FROM camera_permissions WHERE camera_id = ?1", params![id])?;
+    conn.execute("DELETE FROM bookmarks WHERE camera_id = ?1", params![id])?;
     Ok(n > 0)
 }
 
@@ -148,25 +433,41 @@ pub fn set_camera_recording(conn: &Connection, id: &str, recording: bool) -> Res
     Ok(n > 0)
 }
 
-pub fn update_camera(
-    conn: &Connection,
-    id: &str,
-    name: Option<&str>,
-    rtsp_url: Option<&str>,
-    retention_days: Option<Option<i64>>,
-) -> Result<bool> {
-    if let Some(v) = name {
+pub fn update_camera(conn: &Connection, id: &str, patch: &CameraPatch) -> Result<bool> {
+    let exists = get_camera(conn, id)?.is_some();
+    if !exists {
+        return Ok(false);
+    }
+    if let Some(v) = patch.name {
         conn.execute("UPDATE cameras SET name = ?1 WHERE id = ?2", params![v, id])?;
     }
-    if let Some(v) = rtsp_url {
+    if let Some(v) = patch.rtsp_url {
         conn.execute(
             "UPDATE cameras SET rtsp_url = ?1 WHERE id = ?2",
             params![v, id],
         )?;
     }
-    if let Some(v) = retention_days {
+    if let Some(v) = patch.retention_days {
         conn.execute(
             "UPDATE cameras SET retention_days = ?1 WHERE id = ?2",
+            params![v, id],
+        )?;
+    }
+    if let Some(v) = patch.schedule {
+        conn.execute(
+            "UPDATE cameras SET schedule = ?1 WHERE id = ?2",
+            params![v, id],
+        )?;
+    }
+    if let Some(v) = patch.motion_enabled {
+        conn.execute(
+            "UPDATE cameras SET motion_enabled = ?1 WHERE id = ?2",
+            params![v as i64, id],
+        )?;
+    }
+    if let Some(v) = patch.motion_sensitivity {
+        conn.execute(
+            "UPDATE cameras SET motion_sensitivity = ?1 WHERE id = ?2",
             params![v, id],
         )?;
     }
@@ -179,7 +480,10 @@ pub fn update_camera(
 pub fn started_at_from_filename(file_name: &str) -> Option<String> {
     let stem = file_name.rsplit(['/', '\\']).next()?.trim_end_matches(".mp4");
     let dt = NaiveDateTime::parse_from_str(stem, "%Y%m%d-%H%M%S").ok()?;
-    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    Some(
+        DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
 }
 
 pub fn insert_recording(
@@ -207,6 +511,16 @@ fn row_to_recording(r: &rusqlite::Row) -> rusqlite::Result<Recording> {
     })
 }
 
+pub fn get_recording(conn: &Connection, id: i64) -> Result<Option<Recording>> {
+    conn.query_row(
+        "SELECT id, camera_id, path, size, started_at, locked FROM recordings WHERE id = ?1",
+        params![id],
+        row_to_recording,
+    )
+    .optional()
+    .context("querying recording")
+}
+
 pub fn list_recordings(
     conn: &Connection,
     camera_id: Option<&str>,
@@ -215,7 +529,9 @@ pub fn list_recordings(
     const COLS: &str = "SELECT id, camera_id, path, size, started_at, locked FROM recordings";
     let rows = match camera_id {
         Some(c) => {
-            let mut stmt = conn.prepare(&format!("{COLS} WHERE camera_id = ?1 ORDER BY started_at DESC LIMIT ?2"))?;
+            let mut stmt = conn.prepare(&format!(
+                "{COLS} WHERE camera_id = ?1 ORDER BY started_at DESC LIMIT ?2"
+            ))?;
             stmt.query_map(params![c, limit], row_to_recording)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
@@ -232,6 +548,7 @@ pub fn delete_recording(conn: &Connection, id: i64, locked: bool) -> Result<bool
     if locked {
         anyhow::bail!("recording is locked");
     }
+    conn.execute("DELETE FROM bookmarks WHERE recording_id = ?1", params![id])?;
     let n = conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
     Ok(n > 0)
 }
@@ -250,16 +567,7 @@ pub fn all_recordings(conn: &Connection) -> Result<Vec<Recording>> {
         "SELECT id, camera_id, path, size, started_at, locked FROM recordings ORDER BY started_at",
     )?;
     let rows = stmt
-        .query_map([], |r| {
-            Ok(Recording {
-                id: r.get(0)?,
-                camera_id: r.get(1)?,
-                path: r.get(2)?,
-                size: r.get::<_, i64>(3)? as u64,
-                started_at: r.get(4)?,
-                locked: r.get::<_, i64>(5)? != 0,
-            })
-        })?
+        .query_map([], row_to_recording)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -267,7 +575,9 @@ pub fn all_recordings(conn: &Connection) -> Result<Vec<Recording>> {
 pub fn retention_cutoffs(conn: &Connection) -> Result<Vec<(String, i64)>> {
     let mut stmt = conn.prepare("SELECT id, retention_days FROM cameras")?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))))?
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -325,19 +635,32 @@ pub fn select_over_budget(recordings: &[Recording], max_bytes: u64) -> Vec<i64> 
 pub fn delete_recordings_by_id(conn: &Connection, ids: &[i64]) -> Result<u64> {
     let mut n = 0;
     for chunk in ids.chunks(400) {
-        let sql = format!(
-            "DELETE FROM recordings WHERE id IN ({})",
-            chunk.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect::<Vec<_>>().join(", ")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        n += stmt.execute(rusqlite::params_from_iter(chunk))? as u64;
+        let placeholders = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute(
+            &format!("DELETE FROM bookmarks WHERE recording_id IN ({placeholders})"),
+            params_from_iter(chunk),
+        )?;
+        n += conn.execute(
+            &format!("DELETE FROM recordings WHERE id IN ({placeholders})"),
+            params_from_iter(chunk),
+        )? as u64;
     }
     Ok(n)
 }
 
 // ---- events ----
 
-pub fn insert_event(conn: &Connection, camera_id: &str, kind: &str, detail: Option<&str>) -> Result<()> {
+pub fn insert_event(
+    conn: &Connection,
+    camera_id: &str,
+    kind: &str,
+    detail: Option<&str>,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO events (camera_id, kind, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![camera_id, kind, detail, now()],
@@ -345,21 +668,37 @@ pub fn insert_event(conn: &Connection, camera_id: &str, kind: &str, detail: Opti
     Ok(())
 }
 
-pub fn list_events(conn: &Connection, limit: i64) -> Result<Vec<Event>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, camera_id, kind, detail, created_at FROM events ORDER BY id DESC LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![limit], |r| {
-            Ok(Event {
-                id: r.get(0)?,
-                camera_id: r.get(1)?,
-                kind: r.get(2)?,
-                detail: r.get(3)?,
-                created_at: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+pub fn list_events(
+    conn: &Connection,
+    camera_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Event>> {
+    let map = |r: &rusqlite::Row| {
+        Ok(Event {
+            id: r.get(0)?,
+            camera_id: r.get(1)?,
+            kind: r.get(2)?,
+            detail: r.get(3)?,
+            created_at: r.get(4)?,
+        })
+    };
+    let rows = match camera_id {
+        Some(cam) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, camera_id, kind, detail, created_at FROM events
+                 WHERE camera_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![cam, limit], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT id, camera_id, kind, detail, created_at FROM events ORDER BY id DESC LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit], map)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
     Ok(rows)
 }
 
@@ -377,6 +716,498 @@ pub fn file_is_settled(path: &Path, grace_secs: u64) -> bool {
 
 pub fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+// ---- users & permissions ----
+
+fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
+    Ok(User {
+        id: r.get(0)?,
+        username: r.get(1)?,
+        password_hash: r.get(2)?,
+        role: r.get(3)?,
+        enabled: r.get::<_, i64>(4)? != 0,
+        created_at: r.get(5)?,
+    })
+}
+
+pub fn count_users(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+}
+
+pub fn list_users(conn: &Connection) -> Result<Vec<User>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, username, password_hash, role, enabled, created_at FROM users ORDER BY username",
+    )?;
+    let rows = stmt
+        .query_map([], row_to_user)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_user(conn: &Connection, id: i64) -> Result<Option<User>> {
+    conn.query_row(
+        "SELECT id, username, password_hash, role, enabled, created_at FROM users WHERE id = ?1",
+        params![id],
+        row_to_user,
+    )
+    .optional()
+    .context("querying user")
+}
+
+pub fn get_user_by_username(conn: &Connection, username: &str) -> Result<Option<User>> {
+    conn.query_row(
+        "SELECT id, username, password_hash, role, enabled, created_at FROM users WHERE username = ?1",
+        params![username],
+        row_to_user,
+    )
+    .optional()
+    .context("querying user by name")
+}
+
+pub fn insert_user(
+    conn: &Connection,
+    username: &str,
+    password_hash: &str,
+    role: &str,
+    enabled: bool,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO users (username, password_hash, role, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![username, password_hash, role, enabled as i64, now()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn update_user(
+    conn: &Connection,
+    id: i64,
+    username: Option<&str>,
+    password_hash: Option<&str>,
+    role: Option<&str>,
+    enabled: Option<bool>,
+) -> Result<bool> {
+    if get_user(conn, id)?.is_none() {
+        return Ok(false);
+    }
+    if let Some(v) = username {
+        conn.execute("UPDATE users SET username = ?1 WHERE id = ?2", params![v, id])?;
+    }
+    if let Some(v) = password_hash {
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![v, id],
+        )?;
+    }
+    if let Some(v) = role {
+        conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", params![v, id])?;
+    }
+    if let Some(v) = enabled {
+        conn.execute(
+            "UPDATE users SET enabled = ?1 WHERE id = ?2",
+            params![v as i64, id],
+        )?;
+    }
+    Ok(true)
+}
+
+pub fn delete_user(conn: &Connection, id: i64) -> Result<bool> {
+    conn.execute("DELETE FROM camera_permissions WHERE user_id = ?1", params![id])?;
+    let n = conn.execute("DELETE FROM users WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+pub fn count_enabled_admins_except(conn: &Connection, exclude_id: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND enabled = 1 AND id != ?1",
+        params![exclude_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn list_permissions(conn: &Connection, user_id: i64) -> Result<Vec<Permission>> {
+    let mut stmt = conn.prepare(
+        "SELECT camera_id, privilege FROM camera_permissions WHERE user_id = ?1 ORDER BY camera_id",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok(Permission {
+                camera_id: r.get(0)?,
+                privilege: r.get::<_, i64>(1)? as u8,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn set_permissions(conn: &Connection, user_id: i64, perms: &[Permission]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM camera_permissions WHERE user_id = ?1", params![user_id])?;
+    for p in perms {
+        if p.privilege == 0 {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO camera_permissions (user_id, camera_id, privilege) VALUES (?1, ?2, ?3)",
+            params![user_id, p.camera_id, p.privilege as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn camera_privilege(conn: &Connection, user_id: i64, camera_id: &str) -> Result<Option<u8>> {
+    Ok(conn
+        .query_row(
+            "SELECT privilege FROM camera_permissions WHERE user_id = ?1 AND camera_id = ?2",
+            params![user_id, camera_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|p| p as u8))
+}
+
+// ---- bookmarks ----
+
+pub fn insert_bookmark(
+    conn: &Connection,
+    recording_id: i64,
+    camera_id: &str,
+    at_seconds: f64,
+    label: &str,
+    created_by: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO bookmarks (recording_id, camera_id, at_seconds, label, created_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![recording_id, camera_id, at_seconds, label, created_by, now()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn row_to_bookmark(r: &rusqlite::Row) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: r.get(0)?,
+        recording_id: r.get(1)?,
+        camera_id: r.get(2)?,
+        at_seconds: r.get(3)?,
+        label: r.get(4)?,
+        created_by: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
+pub fn list_bookmarks(conn: &Connection, recording_id: i64) -> Result<Vec<Bookmark>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, recording_id, camera_id, at_seconds, label, created_by, created_at
+         FROM bookmarks WHERE recording_id = ?1 ORDER BY at_seconds",
+    )?;
+    let rows = stmt
+        .query_map(params![recording_id], row_to_bookmark)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_bookmark(conn: &Connection, id: i64) -> Result<Option<Bookmark>> {
+    conn.query_row(
+        "SELECT id, recording_id, camera_id, at_seconds, label, created_by, created_at
+         FROM bookmarks WHERE id = ?1",
+        params![id],
+        row_to_bookmark,
+    )
+    .optional()
+    .context("querying bookmark")
+}
+
+pub fn delete_bookmark(conn: &Connection, id: i64) -> Result<bool> {
+    let n = conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+    Ok(n > 0)
+}
+
+// ---- action rules ----
+
+fn row_to_rule(r: &rusqlite::Row) -> rusqlite::Result<ActionRule> {
+    let triggers_json: String = r.get(4)?;
+    let actions_json: String = r.get(5)?;
+    Ok(ActionRule {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        enabled: r.get::<_, i64>(2)? != 0,
+        rule_type: r.get(3)?,
+        triggers: serde_json::from_str(&triggers_json).unwrap_or_default(),
+        actions: serde_json::from_str(&actions_json).unwrap_or_default(),
+        schedule: r.get(6)?,
+        webhook_token: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+const RULE_COLS: &str =
+    "id, name, enabled, rule_type, triggers_json, actions_json, schedule, webhook_token, created_at";
+
+pub fn list_rules(conn: &Connection) -> Result<Vec<ActionRule>> {
+    let mut stmt = conn.prepare(&format!("SELECT {RULE_COLS} FROM action_rules ORDER BY id"))?;
+    let rows = stmt
+        .query_map([], row_to_rule)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_rule(conn: &Connection, id: i64) -> Result<Option<ActionRule>> {
+    conn.query_row(
+        &format!("SELECT {RULE_COLS} FROM action_rules WHERE id = ?1"),
+        params![id],
+        row_to_rule,
+    )
+    .optional()
+    .context("querying action rule")
+}
+
+pub fn get_rule_by_token(conn: &Connection, token: &str) -> Result<Option<ActionRule>> {
+    conn.query_row(
+        &format!("SELECT {RULE_COLS} FROM action_rules WHERE webhook_token = ?1"),
+        params![token],
+        row_to_rule,
+    )
+    .optional()
+    .context("querying action rule by token")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_rule(
+    conn: &Connection,
+    name: &str,
+    enabled: bool,
+    rule_type: i64,
+    triggers: &[RuleTrigger],
+    actions: &[RuleAction],
+    schedule: Option<&str>,
+    webhook_token: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO action_rules (name, enabled, rule_type, triggers_json, actions_json, schedule, webhook_token, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            name,
+            enabled as i64,
+            rule_type,
+            serde_json::to_string(triggers)?,
+            serde_json::to_string(actions)?,
+            schedule,
+            webhook_token,
+            now()
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_rule(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    enabled: bool,
+    rule_type: i64,
+    triggers: &[RuleTrigger],
+    actions: &[RuleAction],
+    schedule: Option<&str>,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE action_rules SET name = ?1, enabled = ?2, rule_type = ?3, triggers_json = ?4,
+         actions_json = ?5, schedule = ?6 WHERE id = ?7",
+        params![
+            name,
+            enabled as i64,
+            rule_type,
+            serde_json::to_string(triggers)?,
+            serde_json::to_string(actions)?,
+            schedule,
+            id
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn delete_rule(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM action_rules WHERE id = ?1", params![id])? > 0)
+}
+
+// ---- notification settings ----
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn get_email_settings(conn: &Connection) -> Result<EmailSettings> {
+    Ok(get_setting(conn, "email_settings")?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
+pub fn set_email_settings(conn: &Connection, cfg: &EmailSettings) -> Result<()> {
+    set_setting(conn, "email_settings", &serde_json::to_string(cfg)?)
+}
+
+pub fn get_push_settings(conn: &Connection) -> Result<PushSettings> {
+    Ok(get_setting(conn, "push_settings")?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
+pub fn set_push_settings(conn: &Connection, cfg: &PushSettings) -> Result<()> {
+    set_setting(conn, "push_settings", &serde_json::to_string(cfg)?)
+}
+
+pub fn list_webhooks(conn: &Connection) -> Result<Vec<Webhook>> {
+    let mut stmt = conn.prepare("SELECT id, name, url, enabled FROM notification_webhooks ORDER BY id")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Webhook {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_webhook(conn: &Connection, id: i64) -> Result<Option<Webhook>> {
+    conn.query_row(
+        "SELECT id, name, url, enabled FROM notification_webhooks WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(Webhook {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+            })
+        },
+    )
+    .optional()
+    .context("querying webhook")
+}
+
+pub fn insert_webhook(conn: &Connection, name: &str, url: &str, enabled: bool) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO notification_webhooks (name, url, enabled) VALUES (?1, ?2, ?3)",
+        params![name, url, enabled as i64],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn update_webhook(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    url: &str,
+    enabled: bool,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE notification_webhooks SET name = ?1, url = ?2, enabled = ?3 WHERE id = ?4",
+        params![name, url, enabled as i64, id],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn delete_webhook(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM notification_webhooks WHERE id = ?1", params![id])? > 0)
+}
+
+fn row_to_notification_rule(r: &rusqlite::Row) -> rusqlite::Result<NotificationRule> {
+    let channels: String = r.get(2)?;
+    Ok(NotificationRule {
+        event_kind: r.get(0)?,
+        enabled: r.get::<_, i64>(1)? != 0,
+        channels: channels
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect(),
+        min_interval: r.get(3)?,
+        schedule: r.get(4)?,
+        subject: r.get(5)?,
+        message: r.get(6)?,
+    })
+}
+
+const NR_COLS: &str = "event_kind, enabled, channels, min_interval, schedule, subject, message";
+
+pub fn list_notification_rules(conn: &Connection) -> Result<Vec<NotificationRule>> {
+    let mut stmt = conn.prepare(&format!("SELECT {NR_COLS} FROM notification_rules ORDER BY event_kind"))?;
+    let rows = stmt
+        .query_map([], row_to_notification_rule)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn get_notification_rule(conn: &Connection, kind: &str) -> Result<Option<NotificationRule>> {
+    conn.query_row(
+        &format!("SELECT {NR_COLS} FROM notification_rules WHERE event_kind = ?1"),
+        params![kind],
+        row_to_notification_rule,
+    )
+    .optional()
+    .context("querying notification rule")
+}
+
+pub fn update_notification_rule(conn: &Connection, rule: &NotificationRule) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE notification_rules SET enabled = ?1, channels = ?2, min_interval = ?3,
+         schedule = ?4, subject = ?5, message = ?6 WHERE event_kind = ?7",
+        params![
+            rule.enabled as i64,
+            rule.channels.join(","),
+            rule.min_interval,
+            rule.schedule,
+            rule.subject,
+            rule.message,
+            rule.event_kind
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+// ---- system logs ----
+
+pub fn log_system(conn: &Connection, username: &str, action: &str, detail: Option<&str>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO system_logs (at, username, action, detail) VALUES (?1, ?2, ?3, ?4)",
+        params![now(), username, action, detail],
+    )?;
+    Ok(())
+}
+
+pub fn list_system_logs(conn: &Connection, limit: i64) -> Result<Vec<SystemLog>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, at, username, action, detail FROM system_logs ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(SystemLog {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                username: r.get(2)?,
+                action: r.get(3)?,
+                detail: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -406,11 +1237,39 @@ mod tests {
         assert_eq!(cams.len(), 1);
         assert_eq!(cams[0].name, "Front");
         assert!(cams[0].recording);
+        assert!(!cams[0].motion_enabled);
+        assert_eq!(cams[0].motion_sensitivity, 50);
+        assert!(cams[0].schedule.is_none());
         assert!(get_camera(&c, "cam1").unwrap().is_some());
-        update_camera(&c, "cam1", Some("Front Door"), None, Some(Some(3))).unwrap();
+        update_camera(
+            &c,
+            "cam1",
+            &CameraPatch {
+                name: Some("Front Door"),
+                retention_days: Some(Some(3)),
+                schedule: Some(Some(&"1".repeat(336))),
+                motion_enabled: Some(true),
+                motion_sensitivity: Some(70),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let cam = get_camera(&c, "cam1").unwrap().unwrap();
         assert_eq!(cam.name, "Front Door");
         assert_eq!(cam.retention_days, Some(3));
+        assert_eq!(cam.schedule.as_deref(), Some("1".repeat(336).as_str()));
+        assert!(cam.motion_enabled);
+        assert_eq!(cam.motion_sensitivity, 70);
+        update_camera(
+            &c,
+            "cam1",
+            &CameraPatch {
+                schedule: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(get_camera(&c, "cam1").unwrap().unwrap().schedule.is_none());
         set_camera_recording(&c, "cam1", false).unwrap();
         assert!(!get_camera(&c, "cam1").unwrap().unwrap().recording);
         assert!(delete_camera(&c, "cam1").unwrap());
@@ -423,7 +1282,10 @@ mod tests {
             started_at_from_filename("20260102-030405.mp4"),
             Some("2026-01-02T03:04:05Z".into())
         );
-        assert_eq!(started_at_from_filename("20260102-030405.MP4".to_lowercase().as_str()), Some("2026-01-02T03:04:05Z".into()));
+        assert_eq!(
+            started_at_from_filename("20260102-030405.MP4".to_lowercase().as_str()),
+            Some("2026-01-02T03:04:05Z".into())
+        );
         assert_eq!(started_at_from_filename("junk.mp4"), None);
     }
 
@@ -432,24 +1294,30 @@ mod tests {
         let c = mem();
         insert_camera(&c, "cam1", "Front", "rtsp://x", true).unwrap();
         assert!(insert_recording(&c, "cam1", "recordings/cam1/a.mp4", 100, "2026-01-01T00:00:00+00:00").unwrap());
-        // duplicate path ignored
         assert!(!insert_recording(&c, "cam1", "recordings/cam1/a.mp4", 100, "2026-01-01T00:00:00+00:00").unwrap());
         insert_recording(&c, "cam1", "recordings/cam1/b.mp4", 200, "2026-01-01T01:00:00+00:00").unwrap();
         let recs = list_recordings(&c, None, 10).unwrap();
         assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].started_at, "2026-01-01T01:00:00+00:00"); // newest first
+        assert_eq!(recs[0].started_at, "2026-01-01T01:00:00+00:00");
         let cam_recs = list_recordings(&c, Some("cam1"), 10).unwrap();
         assert_eq!(cam_recs.len(), 2);
+        let one = get_recording(&c, recs[0].id).unwrap().unwrap();
+        assert_eq!(one.path, "recordings/cam1/b.mp4");
+        insert_bookmark(&c, one.id, "cam1", 12.5, "door", "admin").unwrap();
+        assert!(delete_recording(&c, one.id, one.locked).unwrap());
+        assert!(list_bookmarks(&c, one.id).unwrap().is_empty());
     }
 
     #[test]
     fn expired_by_age_respects_override_and_lock() {
-        let now = DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let recs = vec![
-            rec(1, "a", 10, "2026-01-01T00:00:00+00:00", false), // 9d old, default 7 -> expired
-            rec(2, "a", 10, "2026-01-08T00:00:00+00:00", false), // 2d old -> kept
-            rec(3, "b", 10, "2026-01-01T00:00:00+00:00", false), // override 30d -> kept
-            rec(4, "a", 10, "2026-01-01T00:00:00+00:00", true),  // locked -> kept
+            rec(1, "a", 10, "2026-01-01T00:00:00+00:00", false),
+            rec(2, "a", 10, "2026-01-08T00:00:00+00:00", false),
+            rec(3, "b", 10, "2026-01-01T00:00:00+00:00", false),
+            rec(4, "a", 10, "2026-01-01T00:00:00+00:00", true),
         ];
         let cutoffs = vec![("b".to_string(), 30)];
         assert_eq!(select_expired_by_age(&recs, now, 7, &cutoffs), vec![1]);
@@ -457,34 +1325,156 @@ mod tests {
 
     #[test]
     fn over_budget_deletes_oldest_unlocked() {
-        // ordered oldest-first
         let recs = vec![
             rec(1, "a", 100, "2026-01-01T00:00:00+00:00", false),
             rec(2, "a", 100, "2026-01-02T00:00:00+00:00", true),
             rec(3, "a", 100, "2026-01-03T00:00:00+00:00", false),
         ];
         assert!(select_over_budget(&recs, 1000).is_empty());
-        // budget 150: total 300, overflow 150 -> delete newest? No: oldest-first deletion
-        // from the END of oldest-first list means we remove rec3 then rec1.
         let ids = select_over_budget(&recs, 150);
-        assert_eq!(ids, vec![3, 1]); // locked rec2 never touched
+        assert_eq!(ids, vec![3, 1]);
     }
 
     #[test]
     fn delete_by_id_chunked() {
         let c = mem();
         let ids: Vec<i64> = (1..=5).collect();
-        // rows don't exist; just ensure SQL is valid and count is 0
         assert_eq!(delete_recordings_by_id(&c, &ids).unwrap(), 0);
     }
 
     #[test]
-    fn events_roundtrip() {
+    fn events_roundtrip_and_filter() {
         let c = mem();
         insert_event(&c, "cam1", "recorder_start", Some("ffmpeg up")).unwrap();
         insert_event(&c, "cam1", "recorder_exit", None).unwrap();
-        let evs = list_events(&c, 10).unwrap();
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[0].kind, "recorder_exit");
+        insert_event(&c, "cam2", "motion", None).unwrap();
+        let evs = list_events(&c, None, 10).unwrap();
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].kind, "motion");
+        let cam1 = list_events(&c, Some("cam1"), 10).unwrap();
+        assert_eq!(cam1.len(), 2);
+        assert_eq!(cam1[0].kind, "recorder_exit");
+    }
+
+    #[test]
+    fn users_and_permissions() {
+        let c = mem();
+        let id = insert_user(&c, "alice", "hash", "manager", true).unwrap();
+        let bob = insert_user(&c, "bob", "hash2", "spectator", true).unwrap();
+        assert_eq!(count_users(&c).unwrap(), 2);
+        assert_eq!(count_enabled_admins_except(&c, 0).unwrap(), 0);
+        let alice = get_user_by_username(&c, "alice").unwrap().unwrap();
+        assert_eq!(alice.id, id);
+        assert_eq!(alice.role, "manager");
+        assert!(alice.enabled);
+        set_permissions(
+            &c,
+            id,
+            &[
+                Permission { camera_id: "cam1".into(), privilege: 15 },
+                Permission { camera_id: "cam2".into(), privilege: 0 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(camera_privilege(&c, id, "cam1").unwrap(), Some(15));
+        assert_eq!(camera_privilege(&c, id, "cam2").unwrap(), None);
+        assert_eq!(list_permissions(&c, id).unwrap().len(), 1);
+        update_user(&c, id, Some("alice2"), None, Some("admin"), Some(true)).unwrap();
+        assert_eq!(get_user(&c, id).unwrap().unwrap().username, "alice2");
+        assert_eq!(count_enabled_admins_except(&c, 0).unwrap(), 1);
+        assert!(delete_user(&c, bob).unwrap());
+        assert!(list_permissions(&c, bob).unwrap().is_empty());
+        assert!(get_user(&c, bob).unwrap().is_none());
+    }
+
+    #[test]
+    fn bookmarks_crud() {
+        let c = mem();
+        let id = insert_bookmark(&c, 7, "cam1", 4.5, "person", "admin").unwrap();
+        assert_eq!(get_bookmark(&c, id).unwrap().unwrap().label, "person");
+        assert_eq!(list_bookmarks(&c, 7).unwrap().len(), 1);
+        assert!(delete_bookmark(&c, id).unwrap());
+        assert!(get_bookmark(&c, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn action_rules_crud() {
+        let c = mem();
+        let triggers = vec![RuleTrigger {
+            kind: "motion".into(),
+            camera_id: Some("cam1".into()),
+            min_interval: 30,
+        }];
+        let actions = vec![RuleAction {
+            action_type: "snapshot".into(),
+            camera_id: Some("cam1".into()),
+            duration_seconds: None,
+            url: None,
+            message: None,
+        }];
+        let id = insert_rule(&c, "r1", true, 0, &triggers, &actions, None, "tok123").unwrap();
+        let rule = get_rule(&c, id).unwrap().unwrap();
+        assert_eq!(rule.name, "r1");
+        assert_eq!(rule.triggers, triggers);
+        assert_eq!(rule.actions, actions);
+        assert_eq!(get_rule_by_token(&c, "tok123").unwrap().unwrap().id, id);
+        assert!(update_rule(&c, id, "r2", false, 0, &triggers, &actions, Some("1")).unwrap());
+        let rule = get_rule(&c, id).unwrap().unwrap();
+        assert_eq!(rule.name, "r2");
+        assert!(!rule.enabled);
+        assert_eq!(rule.schedule.as_deref(), Some("1"));
+        assert!(delete_rule(&c, id).unwrap());
+        assert!(get_rule(&c, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn notification_settings_roundtrip() {
+        let c = mem();
+        let rules = list_notification_rules(&c).unwrap();
+        assert!(rules.iter().any(|r| r.event_kind == "motion"));
+        let mut email = get_email_settings(&c).unwrap();
+        assert_eq!(email.smtp_port, 587);
+        assert!(!email.enabled);
+        email.enabled = true;
+        email.smtp_host = "smtp.example.com".into();
+        email.recipients = vec!["a@example.com".into()];
+        set_email_settings(&c, &email).unwrap();
+        assert_eq!(get_email_settings(&c).unwrap().recipients, email.recipients);
+        let push = PushSettings { enabled: true, url: "https://ntfy.sh/x".into(), token: "t".into() };
+        set_push_settings(&c, &push).unwrap();
+        assert_eq!(get_push_settings(&c).unwrap().url, push.url);
+
+        let wid = insert_webhook(&c, "hook", "https://example.com/h", true).unwrap();
+        assert_eq!(list_webhooks(&c).unwrap().len(), 1);
+        assert!(update_webhook(&c, wid, "hook2", "https://example.com/h2", false).unwrap());
+        let w = get_webhook(&c, wid).unwrap().unwrap();
+        assert_eq!(w.name, "hook2");
+        assert!(!w.enabled);
+        assert!(delete_webhook(&c, wid).unwrap());
+
+        let mut rule = get_notification_rule(&c, "motion").unwrap().unwrap();
+        rule.enabled = false;
+        rule.channels = vec!["email".into(), "push".into()];
+        rule.min_interval = 60;
+        rule.subject = "Hi {camera}".into();
+        assert!(update_notification_rule(&c, &rule).unwrap());
+        let got = get_notification_rule(&c, "motion").unwrap().unwrap();
+        assert!(!got.enabled);
+        assert_eq!(got.channels, vec!["email".to_string(), "push".to_string()]);
+        assert_eq!(got.min_interval, 60);
+        assert_eq!(got.subject, "Hi {camera}");
+        assert!(get_notification_rule(&c, "nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn system_logs_roundtrip() {
+        let c = mem();
+        log_system(&c, "admin", "login", Some("ok")).unwrap();
+        log_system(&c, "admin", "camera_add", None).unwrap();
+        let logs = list_system_logs(&c, 10).unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].action, "camera_add");
+        assert_eq!(logs[1].username, "admin");
+        assert_eq!(logs[1].detail.as_deref(), Some("ok"));
     }
 }

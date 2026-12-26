@@ -1,8 +1,13 @@
 mod api;
 mod auth;
+mod automation;
 mod config;
 mod db;
+mod media;
+mod motion;
+mod notify;
 mod recorder;
+mod schedule;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -19,8 +24,8 @@ async fn main() -> anyhow::Result<()> {
     let cfg = config::Config::load(&config_path)?;
     tracing::info!("data dir: {}", cfg.data_dir.display());
 
-    let app = api::AppState::new(cfg)?;
-    api::spawn_workers(app.clone());
+    let (app, rx) = api::AppState::new(cfg)?;
+    api::spawn_workers(app.clone(), rx);
 
     let listener = tokio::net::TcpListener::bind(&app.cfg.listen).await?;
     tracing::info!("rcam listening on {}", app.cfg.listen);
@@ -30,5 +35,6 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     app.recorder.shutdown().await;
+    app.motion.shutdown().await;
     Ok(())
 }

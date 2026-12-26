@@ -12,7 +12,8 @@
       <h1>rcam</h1>
       <p>Video Management System</p>
       <form id="login-form">
-        <input type="password" id="password" placeholder="Admin password" required autofocus>
+        <input type="text" id="username" placeholder="Username" value="admin" autocomplete="username" required autofocus>
+        <input type="password" id="password" placeholder="Password" autocomplete="current-password" required>
         <button type="submit">Sign in</button>
         <div id="login-error" class="error hidden"></div>
       </form>
@@ -27,43 +28,309 @@
         <button data-tab="recordings" class="tab">Recordings</button>
         <button data-tab="cameras" class="tab">Cameras</button>
         <button data-tab="events" class="tab">Events</button>
+        <button data-tab="rules" class="tab">Rules</button>
+        <button data-tab="notifications" class="tab">Notifications</button>
+        <button data-tab="users" class="tab">Users</button>
+        <button data-tab="logs" class="tab">Logs</button>
       </nav>
-      <button id="logout" title="Sign out">⏻</button>
+      <span id="whoami" class="whoami"></span>
+      <button id="logout">Sign out</button>
     </header>
 
     <main>
+      <!-- Live -->
       <section id="tab-live" class="tab-panel">
-        <div id="live-grid" class="grid"></div>
+        <div class="live-layout">
+          <div id="live-grid" class="grid"></div>
+          <aside class="alerts">
+            <h3>Alerts</h3>
+            <div id="alert-list" class="alert-list"></div>
+          </aside>
+        </div>
       </section>
 
+      <!-- Recordings / playback -->
       <section id="tab-recordings" class="tab-panel hidden">
         <div class="toolbar">
           <select id="rec-camera"><option value="">All cameras</option></select>
           <button id="rec-refresh">Refresh</button>
         </div>
+
+        <div id="player-panel" class="panel player-panel hidden">
+          <div class="player-head">
+            <strong id="player-title"></strong>
+            <span id="player-lock-badge" class="badge hidden">locked</span>
+          </div>
+          <div class="video-wrap">
+            <video id="rec-player" playsinline></video>
+            <div id="timeline" class="timeline">
+              <div id="timeline-marks"></div>
+            </div>
+          </div>
+          <div class="player-controls">
+            <button id="play-pause">Play</button>
+            <button id="step-back">⏴ Frame</button>
+            <button id="step-fwd">Frame ⏵</button>
+            <label>Speed
+              <select id="rec-speed">
+                <option value="0.5">0.5x</option>
+                <option value="1">1x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2" selected>2x</option>
+                <option value="4">4x</option>
+              </select>
+            </label>
+            <span id="player-time">0:00 / 0:00</span>
+            <span class="spacer"></span>
+            <button id="rec-lock">Lock</button>
+            <a id="rec-download" class="button" download>Download</a>
+            <button id="rec-delete" class="danger">Delete</button>
+          </div>
+          <div class="player-lists">
+            <div>
+              <h4>Events in clip</h4>
+              <div id="clip-events" class="clip-list"></div>
+            </div>
+            <div>
+              <h4>Bookmarks</h4>
+              <div class="inline-form">
+                <input id="bm-label" placeholder="Bookmark label" maxlength="100">
+                <button id="bm-add">Add at current time</button>
+              </div>
+              <div id="bm-list" class="clip-list"></div>
+            </div>
+          </div>
+        </div>
+
         <table>
-          <thead><tr><th>Camera</th><th>Started (UTC)</th><th>Size</th><th></th></tr></thead>
+          <thead><tr><th>Camera</th><th>Started (UTC)</th><th>Size</th><th>Actions</th></tr></thead>
           <tbody id="rec-rows"></tbody>
         </table>
-        <video id="rec-player" controls class="hidden"></video>
       </section>
 
+      <!-- Cameras -->
       <section id="tab-cameras" class="tab-panel hidden">
-        <form id="cam-form" class="cam-form">
-          <input id="cam-name" placeholder="Name" required>
-          <input id="cam-url" placeholder="rtsp://user:pass@host:554/stream" required>
-          <button type="submit">Add camera</button>
-        </form>
+        <div class="panel">
+          <h3 id="cam-form-title">Add camera</h3>
+          <form id="cam-form" class="form-grid">
+            <input type="hidden" id="cam-id">
+            <label>Name <input id="cam-name" required maxlength="100"></label>
+            <label>RTSP URL <input id="cam-url" placeholder="rtsp://user:pass@host:554/stream" required></label>
+            <label>Retention days (0 = global default) <input id="cam-retention" type="number" min="0" max="3650" value="0"></label>
+            <label>Motion sensitivity (1–100) <input id="cam-sensitivity" type="number" min="1" max="100" value="50"></label>
+            <label class="check"><input type="checkbox" id="cam-recording" checked> Recording enabled (master switch)</label>
+            <label class="check"><input type="checkbox" id="cam-motion-enabled"> Motion detection enabled</label>
+            <label class="check full"><input type="checkbox" id="cam-sched-use"> Use recording schedule (otherwise continuous while recording is enabled)</label>
+            <div class="sched-box full hidden" id="cam-sched-wrap">
+              <div class="sched-actions">
+                <button type="button" id="cam-sched-clear">Clear (off)</button>
+                <button type="button" id="cam-sched-cont">All continuous</button>
+                <button type="button" id="cam-sched-motion">All motion</button>
+              </div>
+              <div id="cam-schedule" class="sched-scroll"></div>
+              <div class="legend">
+                <span class="swatch d0"></span> off
+                <span class="swatch d1"></span> continuous
+                <span class="swatch d2"></span> motion-triggered
+              </div>
+            </div>
+            <div class="form-actions full">
+              <button type="submit">Save camera</button>
+              <button type="button" id="cam-cancel" class="hidden secondary">Cancel edit</button>
+              <span id="cam-status" class="status"></span>
+            </div>
+          </form>
+        </div>
         <table>
-          <thead><tr><th>Name</th><th>URL</th><th>Recording</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>RTSP URL</th><th>Recording</th><th>Motion</th><th>Schedule</th><th>Actions</th></tr></thead>
           <tbody id="cam-rows"></tbody>
         </table>
       </section>
 
+      <!-- Events -->
       <section id="tab-events" class="tab-panel hidden">
+        <div class="toolbar">
+          <button id="events-refresh">Refresh</button>
+          <span id="events-status" class="status"></span>
+        </div>
         <table>
           <thead><tr><th>Time (UTC)</th><th>Camera</th><th>Kind</th><th>Detail</th></tr></thead>
           <tbody id="event-rows"></tbody>
+        </table>
+      </section>
+
+      <!-- Action rules -->
+      <section id="tab-rules" class="tab-panel hidden">
+        <div class="panel">
+          <h3 id="rule-form-title">Add action rule</h3>
+          <form id="rule-form" class="form-grid">
+            <input type="hidden" id="rule-id">
+            <label>Name <input id="rule-name" required maxlength="100"></label>
+            <label>Type
+              <select id="rule-type">
+                <option value="0">Triggered by event</option>
+                <option value="1">Scheduled</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="rule-enabled" checked> Enabled</label>
+
+            <div id="rule-triggers-wrap" class="full">
+              <div class="section-head">
+                <h4>Triggers (1–5)</h4>
+                <button type="button" id="rule-add-trigger">Add trigger</button>
+              </div>
+              <div id="rule-triggers"></div>
+            </div>
+
+            <div class="full">
+              <label class="check"><input type="checkbox" id="rule-sched-use"> <span id="rule-sched-label">Limit to active schedule</span></label>
+              <div id="rule-sched-wrap" class="sched-box hidden">
+                <div class="sched-actions">
+                  <button type="button" id="rule-sched-clear">Clear</button>
+                  <button type="button" id="rule-sched-all">All active</button>
+                </div>
+                <div id="rule-schedule" class="sched-scroll"></div>
+                <div class="legend">
+                  <span class="swatch d0"></span> inactive
+                  <span class="swatch d1"></span> active
+                </div>
+              </div>
+            </div>
+
+            <div class="full">
+              <div class="section-head">
+                <h4>Actions (1–5)</h4>
+                <button type="button" id="rule-add-action">Add action</button>
+              </div>
+              <div id="rule-actions"></div>
+            </div>
+
+            <div class="form-actions full">
+              <button type="submit">Save rule</button>
+              <button type="button" id="rule-cancel" class="hidden secondary">Cancel edit</button>
+              <span id="rule-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+        <div id="rule-list" class="cards"></div>
+      </section>
+
+      <!-- Notifications -->
+      <section id="tab-notifications" class="tab-panel hidden">
+        <div class="panel">
+          <h3>Email (SMTP)</h3>
+          <form id="email-form" class="form-grid">
+            <label class="check"><input type="checkbox" id="email-enabled"> Enabled</label>
+            <label>SMTP host <input id="email-host"></label>
+            <label>SMTP port <input id="email-port" type="number" min="1" max="65535" value="587"></label>
+            <label>Security
+              <select id="email-security">
+                <option value="starttls">STARTTLS</option>
+                <option value="tls">TLS</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label>Username <input id="email-username" autocomplete="off"></label>
+            <label>Password <input id="email-password" type="password" autocomplete="new-password" placeholder="unchanged"></label>
+            <label>From address <input id="email-from" type="email"></label>
+            <label>From name <input id="email-from-name"></label>
+            <label>Subject prefix <input id="email-prefix" maxlength="100"></label>
+            <label class="check"><input type="checkbox" id="email-attach" checked> Attach snapshot</label>
+            <label class="full">Recipients (one per line, max 10)
+              <textarea id="email-recipients" rows="3"></textarea>
+            </label>
+            <div class="form-actions full">
+              <button type="submit">Save email</button>
+              <button type="button" id="email-test" class="secondary">Send test email</button>
+              <span id="email-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>Push notifications (ntfy-compatible)</h3>
+          <form id="push-form" class="form-grid">
+            <label class="check"><input type="checkbox" id="push-enabled"> Enabled</label>
+            <label>Topic URL <input id="push-url" placeholder="https://ntfy.sh/my-rcam-topic"></label>
+            <label>Bearer token (optional) <input id="push-token" type="password" autocomplete="off" placeholder="unchanged"></label>
+            <div class="form-actions full">
+              <button type="submit">Save push</button>
+              <button type="button" id="push-test" class="secondary">Send test push</button>
+              <span id="push-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>Notification webhooks</h3>
+          <form id="webhook-form" class="form-grid">
+            <input type="hidden" id="webhook-id">
+            <label>Name <input id="webhook-name" required maxlength="100"></label>
+            <label>URL <input id="webhook-url" placeholder="https://example.com/hook" required></label>
+            <label class="check"><input type="checkbox" id="webhook-enabled" checked> Enabled</label>
+            <div class="form-actions full">
+              <button type="submit" id="webhook-save">Add webhook</button>
+              <button type="button" id="webhook-cancel" class="hidden secondary">Cancel edit</button>
+              <span id="webhook-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>URL</th><th>Enabled</th><th>Actions</th></tr></thead>
+            <tbody id="webhook-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Per-event notifications</h3>
+          <p class="hint">Templates support {camera}, {event}, {time}, {detail}, {count}. Channels only fire when configured above. Mute schedule: 1 = notify, 0 = muted (leave schedule empty to always notify). Min interval &gt; 0 combines events per camera/event.</p>
+          <div id="notif-rules" class="cards"></div>
+        </div>
+      </section>
+
+      <!-- Users -->
+      <section id="tab-users" class="tab-panel hidden">
+        <div class="panel">
+          <h3 id="user-form-title">Add user</h3>
+          <form id="user-form" class="form-grid">
+            <input type="hidden" id="user-id">
+            <label>Username <input id="user-username" required maxlength="64" autocomplete="off"></label>
+            <label>Password <input id="user-password" type="password" autocomplete="new-password" placeholder="min 8 characters"></label>
+            <label>Role
+              <select id="user-role">
+                <option value="admin">Admin — everything, including users</option>
+                <option value="site_admin">Site admin — everything except users</option>
+                <option value="manager">Manager — cameras, rules, recordings on permitted cameras</option>
+                <option value="spectator">Spectator — live, playback, snapshot on permitted cameras</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="user-enabled" checked> Enabled</label>
+            <div class="full">
+              <h4>Per-camera permissions</h4>
+              <div id="user-perms" class="perm-grid"></div>
+              <p class="hint">Admin and site admin roles can access all cameras automatically.</p>
+            </div>
+            <div class="form-actions full">
+              <button type="submit">Save user</button>
+              <button type="button" id="user-cancel" class="hidden secondary">Cancel edit</button>
+              <span id="user-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+        <table>
+          <thead><tr><th>Username</th><th>Role</th><th>Enabled</th><th>Permissions</th><th>Actions</th></tr></thead>
+          <tbody id="user-rows"></tbody>
+        </table>
+      </section>
+
+      <!-- System logs -->
+      <section id="tab-logs" class="tab-panel hidden">
+        <div class="toolbar">
+          <button id="logs-refresh">Refresh</button>
+          <span id="logs-status" class="status"></span>
+        </div>
+        <table>
+          <thead><tr><th>Time (UTC)</th><th>User</th><th>Action</th><th>Detail</th></tr></thead>
+          <tbody id="log-rows"></tbody>
         </table>
       </section>
     </main>

@@ -29,7 +29,7 @@ Status legend:
 - [ ] RTMP ingest (drones/body cams) — Phase 3
 - [ ] Batch add: xlsx import, IP-range scan — Phase 3
 - [ ] Multi-stream (separate res/fps per stream) — Phase 3
-- [~] Event detection types from camera: motion, tampering, PIR — Phase 2 (server-side motion first)
+- [~] Event detection types from camera: motion, tampering, PIR — server-side motion detection implemented (ffmpeg scene analysis); camera-native tamper/PIR via ONVIF Phase 3
 - [ ] PTZ control (pan/tilt/zoom, presets, patrol, auto-tracking) — Phase 3
 - [ ] Camera info OSD (timestamp/position) — Phase 3
 - [ ] Advanced vendor events: AXIS ACAP, Hikvision Smart Events, Dahua IVS — Phase 3+ (per-vendor)
@@ -41,9 +41,9 @@ Status legend:
 - [ ] Custom layouts up to 100 channels, sequential rotation, alert layouts, group layouts — Phase 2/3
 - [ ] I/O widget channels (manual triggers) — Phase 3
 - [ ] Interactive maps (OSM/Google/custom tiles, multi-floor, multi-site) — Phase 3
-- [~] Alert panel (live events) — Phase 2 (with event log)
+- [x] Alert panel (recent events in live view, 5 s polling)
 - [x] Snapshot capture (on demand)
-- [ ] Snapshot blur/mask/download workflow — mask Phase 3, download Phase 2
+- [~] Snapshot download from web UI — blur/mask Phase 3
 - [ ] Static privacy masking — Phase 3
 - [ ] Dynamic privacy masking — n/a-ish (needs people detection; Phase 4 equivalent)
 - [ ] System watermarks on live feeds — Phase 3
@@ -57,15 +57,15 @@ Status legend:
 
 - [x] Continuous recording (segmented MP4, per-camera)
 - [x] Manual recording start/stop per camera
-- [ ] Scheduled recording (per-camera schedules, calendar) — Phase 2
-- [ ] Motion/event-triggered recording — Phase 2
+- [x] Scheduled recording (per-camera 7×48 half-hour weekly schedule, server local time)
+- [x] Motion/event-triggered recording (2 s pre-buffer ring promoted inside motion window; action-rule continuous override)
 - [x] Pre/post-record buffer (5–300 s) — Phase 2
 - [ ] Recording truncation (1–240 min clips) — covered by segment length config (P1)
 - [ ] Dual recording (2nd stream, different res/fps/retention) — Phase 3
 - [ ] Edge recording (camera SD card) — Phase 3 (ONVIF edge)
 - [ ] Smart time-lapse — Phase 3
 - [x] Retention by age (per-camera override + global default)
-- [ ] Retention by storage size — Phase 2 (global max-size implemented in P1)
+- [x] Retention by global storage cap (oldest unlocked recordings first); per-camera quotas Phase 3
 - [ ] Recording indexing/sync with filesystem — P1 scanner covers insert; two-way sync Phase 3
 - [x] Recording encryption at rest — Phase 3 (LUKS/volume level recommended instead)
 
@@ -73,9 +73,9 @@ Status legend:
 
 - [x] Playback of recorded segments in web UI
 - [x] Recording download (MP4)
-- [ ] Timeline scrubber with event overlay — Phase 2
-- [ ] Bookmarks/labels — Phase 2
-- [ ] Player controls: speed 0.25x–5x, frame step, event jump — Phase 2 (browser `<video>` gives speed natively; event jump needs event index)
+- [x] Timeline scrubber with event markers and bookmark overlay
+- [x] Bookmarks/labels per recording
+- [x] Player controls: speed 0.5x–4x, 1/30 s frame step, event/bookmark jump, click-to-seek timeline
 - [ ] Image enhancement (brightness/contrast/saturation/sharpness) — Phase 3 (CSS filters)
 - [ ] Merge clips + download as one file — Phase 3
 - [ ] Password-protected downloads — Phase 3
@@ -85,7 +85,7 @@ Status legend:
 
 ## 5. Video analytics / AI
 
-- [~] Motion detection (server-side, ffmpeg scene analysis) — Phase 2
+- [x] Motion detection (server-side, ffmpeg scene-score probe at 2 fps, per-camera sensitivity 1–100)
 - [ ] Object detection (person/vehicle), intrusion, loitering, crowd, vacancy, smoke — Phase 4: open-source equivalents (e.g. YOLO-based) on decoded frames; bundled ML training models are `[n/a]`
 - [ ] Face recognition (10k profiles) — Phase 4 (open-source face detection/recognition; recognition model is external)
 - [ ] License plate recognition — Phase 4 (open-source LPR; LPR model is external)
@@ -95,17 +95,17 @@ Status legend:
 
 ## 6. Notifications
 
-- [ ] Email (SMTP, up to 10 recipients, snapshot attachments) — Phase 2
-- [ ] Webhooks — Phase 2
-- [ ] Push notifications — Phase 2 (generic: ntfy/ntfy.sh or ntfy-compatible)
+- [x] Email (SMTP none/STARTTLS/TLS, up to 10 recipients, snapshot attachments)
+- [x] Webhooks (outbound JSON POST with test endpoint)
+- [x] Push notifications (generic ntfy-compatible; optional bearer token)
 - [ ] SMS — Phase 4 (needs paid gateway)
-- [ ] Per-event customization, notification combining, muting schedules — Phase 2
+- [x] Per-event customization, notification combining, muting schedules
 
 ## 7. Rules & automation
 
-- [ ] Action Rules (event → action; ≤5 triggers, ≤5 actions each) — Phase 2
-- [ ] Schedule-based rule triggers — Phase 2
-- [ ] Webhooks as triggers and actions — Phase 2
+- [x] Action Rules (event → record/snapshot/notify/webhook; ≤5 triggers, ≤5 actions each)
+- [x] Schedule-based rule triggers (0→1 schedule edge) and active-window limits
+- [x] Webhooks as triggers (`POST /hooks/{token}`) and actions
 - [ ] Operational modes & geofencing — manual/API-activated modes — Phase 3
 
 ## 8. Multi-site management
@@ -122,16 +122,16 @@ Status legend:
 
 ## 10. Users & privileges
 
-- [x] Single admin user (password login, bearer tokens) — P1
-- [ ] Roles: admin / site admin / manager / spectator, per-camera permissions — Phase 2
+- [x] Password login (Argon2id hashes), bearer tokens, logout, per-user session revocation
+- [x] Roles: admin / site_admin / manager / spectator, per-camera permissions (live/playback/record/snapshot)
 - [ ] Account activation schedules, auto sign-out of inactive — Phase 3
 - [ ] Dual Authorization (supervisor elevation) — Phase 3
 - [ ] Domain/LDAP integration — Phase 3
 
 ## 11. Logs & system
 
-- [x] Event log (recorder start/stop, camera up/down) — P1 minimal
-- [ ] System log of all operations — Phase 2
+- [x] Event log (motion, camera up/down, recording on/off, action rules, camera changes)
+- [x] System log of all operations (logins, camera/recording/rule/notification/user changes, notification failures)
 - [ ] Log download HTML/XLSX, rotation, syslog forward — Phase 3
 - [ ] NTP server for devices — `[n/a]` (host NTP; document)
 

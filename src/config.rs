@@ -12,7 +12,8 @@ pub struct Config {
     /// Where recordings, snapshots and the database live.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
-    /// Admin password for the web UI / API.
+    /// Bootstrap password for the initial `admin` user (only used while the
+    /// users table is empty; change it from the Users tab afterwards).
     pub admin_password: String,
     /// ffmpeg binary used for ingest, remux and snapshots.
     #[serde(default = "default_ffmpeg")]
@@ -32,6 +33,12 @@ pub struct Config {
     /// Bearer-token lifetime in seconds.
     #[serde(default = "default_token_ttl")]
     pub token_ttl_seconds: i64,
+    /// Pre-record buffer in seconds for motion-triggered recording (5..=300).
+    #[serde(default = "default_pre_record")]
+    pub pre_record_seconds: u64,
+    /// Post-record time in seconds for motion-triggered recording (5..=300).
+    #[serde(default = "default_post_record")]
+    pub post_record_seconds: u64,
 }
 
 fn default_listen() -> String {
@@ -54,6 +61,12 @@ fn default_retention_days() -> i64 {
 }
 fn default_token_ttl() -> i64 {
     86_400
+}
+fn default_pre_record() -> u64 {
+    5
+}
+fn default_post_record() -> u64 {
+    10
 }
 
 impl Config {
@@ -78,6 +91,14 @@ impl Config {
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(!self.admin_password.is_empty(), "admin_password must not be empty");
         anyhow::ensure!(self.segment_seconds >= 5, "segment_seconds must be >= 5");
+        anyhow::ensure!(
+            (5..=300).contains(&self.pre_record_seconds),
+            "pre_record_seconds must be 5..=300"
+        );
+        anyhow::ensure!(
+            (5..=300).contains(&self.post_record_seconds),
+            "post_record_seconds must be 5..=300"
+        );
         Ok(())
     }
 
@@ -101,11 +122,25 @@ mod tests {
         assert_eq!(c.segment_seconds, 300);
         assert_eq!(c.retention_days, 7);
         assert_eq!(c.max_storage_gb, 0);
+        assert_eq!(c.pre_record_seconds, 5);
+        assert_eq!(c.post_record_seconds, 10);
     }
 
     #[test]
     fn unknown_field_rejected() {
         assert!(toml::from_str::<Config>("admin_password = \"x\"\nnope = 1").is_err());
+    }
+
+    #[test]
+    fn record_buffer_bounds() {
+        let mut c: Config = toml::from_str("admin_password = \"x\"").unwrap();
+        c.pre_record_seconds = 4;
+        assert!(c.validate().is_err());
+        c.pre_record_seconds = 5;
+        c.post_record_seconds = 301;
+        assert!(c.validate().is_err());
+        c.post_record_seconds = 300;
+        assert!(c.validate().is_ok());
     }
 
     #[test]

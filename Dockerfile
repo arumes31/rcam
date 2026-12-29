@@ -9,10 +9,14 @@ RUN touch src/main.rs && cargo build --release
 
 # ---- runtime ----
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/arumes31/rcam"
+LABEL org.opencontainers.image.description="Self-hosted Rust NVR and IP-camera workstation with zero license limits"
+LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg rsync ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/rcam /usr/local/bin/rcam
+WORKDIR /
 VOLUME /data
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/rcam"]

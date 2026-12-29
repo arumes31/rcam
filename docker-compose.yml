@@ -1,11 +1,13 @@
 services:
   rcam:
-    build: .
+    image: ghcr.io/arumes31/rcam:latest # multi-arch: linux/amd64, linux/arm64
+    # build: .                         # uncomment to build locally instead
     ports:
-      - "8080:8080"
-    volumes:
-      - ./data:/data
-      - ./docker/config.toml:/etc/rcam/config.toml:ro
+      - "8080:8080"                    # web UI & API port
     environment:
-      RCAM_CONFIG: /etc/rcam/config.toml
+      RCAM_CONFIG: /etc/rcam/config.toml # optional; defaults apply if missing
+      RCAM_ADMIN_PASSWORD: change-me     # initial admin password (first boot)
+    volumes:
+      - ./data:/data                   # SQLite DB, recordings, snapshots
+      # - ./docker/config.toml:/etc/rcam/config.toml:ro
     restart: unless-stopped

@@ -1,0 +1,61 @@
+# Configuration & Permissions Reference
+
+## Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RCAM_CONFIG` | `./config.toml` | Path to the TOML configuration file. If missing, defaults are used. |
+| `RCAM_ADMIN_PASSWORD` | `admin` | Bootstrap password for the initial `admin` user when `config.toml` does not exist and the `users` table is empty. |
+| `RUST_LOG` | `info` | `tracing-subscriber` log filter (e.g. `rcam=debug,info`). |
+
+## `config.toml` Keys
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `listen` | `0.0.0.0:8080` | HTTP bind address |
+| `data_dir` | `./data` | Root directory for SQLite DB, recordings, snapshots, prebuffer, and time-lapse frames |
+| `admin_password` | — | **Required** when loading a TOML file; bootstraps the first `admin` user while `users` is empty |
+| `ffmpeg_path` | `ffmpeg` | Path to `ffmpeg` (`ffprobe` is resolved alongside it for Optical Diag) |
+| `segment_seconds` | `300` | Default recording segment length in seconds (`>= 5`) |
+| `scan_interval_seconds` | `10` | Filesystem segment index frequency in seconds |
+| `retention_days` | `7` | Default retention in days (per-camera override supported) |
+| `max_storage_gb` | `0` | Global recording storage cap in GB (`0` = unlimited) |
+| `token_ttl_seconds` | `86400` | Bearer-token lifetime in seconds |
+| `pre_record_seconds` | `5` | Motion pre-record buffer in seconds (`5..=300`) |
+| `post_record_seconds` | `10` | Motion post-record tail in seconds (`5..=300`) |
+
+## Roles & Per-Camera Permissions
+
+| Role | Capabilities |
+|------|--------------|
+| `admin` | Full access including user management and dual-auth configuration |
+| `site_admin` | Cameras, rules, notifications, system logs, all cameras (no user management) |
+| `manager` | Camera CRUD/recording/delete and action rules on permitted cameras only |
+| `spectator` | Live view, playback, and snapshot on permitted cameras |
+
+Per-camera permissions use a 4-bit mask:
+- Live: `1`
+- Playback: `2`
+- Record: `4`
+- Snapshot: `8`
+
+Passwords are hashed with Argon2id. Bearer tokens live in memory and are revocable per user. Users can also configure a 336-digit weekly activation schedule (`0`/`1`), an inactivity sign-out timeout, and optional LDAP/LDAPS fallback authentication.
+
+## Recording Modes & Schedules
+
+- **No schedule:** continuous while `recording` is enabled.
+- **Weekly schedule:** 336 digits (Mon–Sun × 48 half-hour slots, server local time): `0` off, `1` continuous, `2` motion-triggered.
+- **Motion detection:** `ffmpeg` scene-score probe (2 fps) with sensitivity `1–100`.
+- **Dual recording:** records `substream_url` in parallel to `sub_*.mp4` with separate `sub_retention_days`.
+- **Edge recording:** polls `edge_source` every 15 s for settled MP4 files and copies them in.
+- **Retention:** enforces per-camera `retention_days`, global `max_storage_gb`, and per-camera `quota_gb`, never deleting locked or protected recordings.
+
+## Known Limitations
+
+- `/recordings/*` static segment files are currently unauthenticated — keep behind a trusted LAN or reverse proxy with authentication.
+- Deleting or migrating a camera removes database rows only; delete camera recording folders manually to reclaim disk space.
+- Live MSE playback assumes H.264 (browser H.265 MSE support varies).
+- Calibration sliders apply live CSS filters in the browser and persist settings in SQLite without sending ISP commands over ONVIF.
+- No app-level encryption at rest (use host/volume encryption such as LUKS/dm-crypt).
+- No native mobile/desktop binaries or hardware joystick support; NTP is delegated to the host.
+- Scale figures in `FEATURES.md` are architectural targets and have not been load-tested.

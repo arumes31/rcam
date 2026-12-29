@@ -502,7 +502,9 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
             "timestamp": db::now(),
         });
         for hook in webhooks.into_iter().filter(|w| w.enabled) {
-            if let Err(e) = send_webhook(&app.http, &hook.url, &hook_payload).await {
+            let formatted =
+                crate::integrations::format_webhook_payload(&hook.preset, &hook_payload);
+            if let Err(e) = send_webhook(&app.http, &hook.url, &formatted).await {
                 tracing::warn!(webhook = %hook.name, "webhook notification failed: {e}");
                 log_system(
                     app,

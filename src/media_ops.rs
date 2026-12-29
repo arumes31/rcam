@@ -513,11 +513,17 @@ async fn render_timelapse(
         "timelapse_render",
         Some(&format!("{camera_id}/{name}")),
     );
+    let url = crate::totp::media_url_for(
+        &app.media_secret,
+        &format!("recordings/{camera_id}/{name}"),
+        chrono::Utc::now().timestamp(),
+        3600,
+    );
     Ok(Json(json!({
         "camera_id": camera_id,
         "frames": indices.len(),
         "file": name,
-        "url": format!("/recordings/{camera_id}/{name}"),
+        "url": url,
     })))
 }
 
@@ -615,6 +621,13 @@ pub fn normalize_event_kind(raw: &str) -> (&'static str, Option<String>) {
         "pir" | "pirdetection" => exact("pir"),
         "person" | "human" | "people" | "humanbody" | "pedestrian" => exact("person"),
         "vehicle" | "car" | "truck" | "motorvehicle" | "vehicle_detection" => exact("vehicle"),
+        "pet" | "animal" | "dog" | "cat" => exact("pet"),
+        "package" | "parcel" | "delivery" => exact("package"),
+        "doorbell" | "doorbell_ring" | "ring" | "chime" => exact("doorbell_ring"),
+        "audio_alarm" | "smoke_alarm" | "co_alarm" | "alarm_sound" => exact("audio_alarm"),
+        "glass_break" | "glassbreak" => exact("glass_break"),
+        "bark" | "barking" | "dog_bark" => exact("bark"),
+        "cry" | "crying" | "baby_cry" => exact("cry"),
         "face" | "facedetection" | "facedetect" => exact("face"),
         "plate" | "lpr" | "anpr" | "licenseplate" | "license_plate" | "platedetection" => {
             exact("plate")
@@ -635,6 +648,13 @@ pub fn normalize_event_kind(raw: &str) -> (&'static str, Option<String>) {
                 ("crowd", "crowd"),
                 ("vacancy", "vacancy"),
                 ("smoke", "smoke"),
+                ("doorbell", "doorbell_ring"),
+                ("package", "package"),
+                ("parcel", "package"),
+                ("glass", "glass_break"),
+                ("bark", "bark"),
+                ("cry", "cry"),
+                ("pet", "pet"),
                 ("plate", "plate"),
                 ("face", "face"),
                 ("vehicle", "vehicle"),

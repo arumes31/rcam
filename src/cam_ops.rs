@@ -1576,7 +1576,7 @@ fn list_presets(conn: &Connection, camera_id: &str) -> anyhow::Result<Vec<PtzPre
     Ok(rows)
 }
 
-fn get_preset(conn: &Connection, id: i64) -> anyhow::Result<Option<PtzPreset>> {
+pub(crate) fn get_preset(conn: &Connection, id: i64) -> anyhow::Result<Option<PtzPreset>> {
     Ok(conn
         .query_row(
             "SELECT id, camera_id, name, token, pan, tilt, zoom FROM ptz_presets WHERE id = ?1",
@@ -1618,13 +1618,13 @@ fn get_patrol(conn: &Connection, id: i64) -> anyhow::Result<Option<PtzPatrol>> {
         .optional()?)
 }
 
-struct PtzCtx {
-    ptz_url: String,
-    profile: String,
-    creds: Option<(String, String)>,
+pub(crate) struct PtzCtx {
+    pub ptz_url: String,
+    pub profile: String,
+    pub creds: Option<(String, String)>,
 }
 
-async fn resolve_ptz(app: &AppState, cam: &Camera) -> R<PtzCtx> {
+pub(crate) async fn resolve_ptz(app: &AppState, cam: &Camera) -> R<PtzCtx> {
     let dev = onvif::device_url(cam).ok_or_else(|| bad("camera has no ONVIF host configured"))?;
     let creds = onvif::creds(cam).map(|(u, p)| (u.to_string(), p.to_string()));
     let cred_refs = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));

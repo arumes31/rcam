@@ -33,9 +33,11 @@ pub const ZONE_KINDS: [&str; 8] = [
     "count",
 ];
 
-pub const ANALYTICS_KINDS: [&str; 10] = [
+pub const ANALYTICS_KINDS: [&str; 17] = [
     "person",
     "vehicle",
+    "pet",
+    "package",
     "plate",
     "face",
     "intrusion",
@@ -43,6 +45,11 @@ pub const ANALYTICS_KINDS: [&str; 10] = [
     "crowd",
     "vacancy",
     "smoke",
+    "doorbell_ring",
+    "audio_alarm",
+    "glass_break",
+    "bark",
+    "cry",
     "analytics",
 ];
 

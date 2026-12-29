@@ -6,7 +6,7 @@
 |----------|---------|-------------|
 | `RCAM_CONFIG` | `./config.toml` | Path to the TOML configuration file. If missing, defaults are used. |
 | `RCAM_ADMIN_PASSWORD` | `admin` | Bootstrap password for the initial `admin` user when `config.toml` does not exist and the `users` table is empty. |
-| `RUST_LOG` | `info` | `tracing-subscriber` log filter (e.g. `rcam=debug,info`). |
+| `RUST_LOG` | `rcam=info,tower_http=warn` | `tracing-subscriber` log filter (e.g. `rcam=debug,info`). |
 
 ## `config.toml` Keys
 
@@ -28,8 +28,8 @@
 
 | Role | Capabilities |
 |------|--------------|
-| `admin` | Full access including user management and dual-auth configuration |
-| `site_admin` | Cameras, rules, notifications, system logs, all cameras (no user management) |
+| `admin` | Full access including user management |
+| `site_admin` | Cameras, rules, notifications, system logs, dual-auth config/approvals, all cameras (no user management) |
 | `manager` | Camera CRUD/recording/delete and action rules on permitted cameras only |
 | `spectator` | Live view, playback, and snapshot on permitted cameras |
 

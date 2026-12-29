@@ -24,7 +24,8 @@ jobs:
           pkg="rcam-${TAG}-x86_64-unknown-linux-gnu"
           mkdir -p "$pkg"
           cp target/release/rcam "$pkg/"
-          cp README.md LICENSE-MIT LICENSE-APACHE config.toml "$pkg/"
+          cp config.toml "$pkg/config.example.toml"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$pkg/"
           tar -czf "${pkg}.tar.gz" "$pkg"
           sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
       - name: Publish GitHub Release
@@ -33,4 +34,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           pkg="rcam-${TAG}-x86_64-unknown-linux-gnu"
-          gh release create "$TAG" "${pkg}.tar.gz" "${pkg}.tar.gz.sha256" --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${pkg}.tar.gz" "${pkg}.tar.gz.sha256" --clobber
+          else
+            extra=""
+            case "$TAG" in *-*) extra="--prerelease" ;; esac
+            gh release create "$TAG" "${pkg}.tar.gz" "${pkg}.tar.gz.sha256" --generate-notes $extra
+          fi

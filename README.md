@@ -1,4 +1,4 @@
-<div align="center"><a name="readme-top"></a>
+<div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
@@ -59,34 +59,35 @@ services:
     ports:
       - "8080:8080"                      # web UI & REST API
     environment:
-      RCAM_ADMIN_PASSWORD: change-me     # initial admin password on first boot
+      RCAM_ADMIN_PASSWORD: ${RCAM_ADMIN_PASSWORD:?set RCAM_ADMIN_PASSWORD} # first boot only
     volumes:
       - ./data:/data                     # SQLite DB, recordings, snapshots
     restart: unless-stopped
 ```
 
-Save as `compose.yaml` (or use the repo's [docker-compose.yml](docker-compose.yml)) and run:
+Set `RCAM_ADMIN_PASSWORD` in your environment or `.env` file, save as `compose.yaml` (or use the repo's [docker-compose.yml](docker-compose.yml), which mounts `./docker/config.toml` and takes precedence over `RCAM_ADMIN_PASSWORD`), and run:
 
 ```bash
+export RCAM_ADMIN_PASSWORD="your-strong-password"
 docker compose up -d
 # open http://localhost:8080
 ```
 
 ### `docker run`
 
-Published for **`linux/amd64`** and **`linux/arm64`** on GHCR (`:latest` and release tags such as `:v0.1.0`):
+Published for **`linux/amd64`** and **`linux/arm64`** on GHCR (`:latest`, `:v0.1.0`, and `:0.1.0` on release tags):
 
 ```bash
 docker run -d \
   --name rcam \
   -p 8080:8080 \
-  -e RCAM_ADMIN_PASSWORD=change-me \
+  -e RCAM_ADMIN_PASSWORD="your-strong-password" \
   -v rcam-data:/data \
   --restart unless-stopped \
   ghcr.io/arumes31/rcam:latest
 ```
 
-To pin a specific release tag, replace `:latest` with `:v0.1.0`.
+To pin a specific release tag, replace `:latest` with `:v0.1.0` (or `:0.1.0`).
 
 <details>
 <summary><strong>Build from source (Cargo)</strong></summary>
@@ -96,8 +97,9 @@ Requires Rust (edition 2024), `ffmpeg`, `ffprobe`, and optionally `rsync` on `PA
 ```bash
 git clone https://github.com/arumes31/rcam.git
 cd rcam
+# edit config.toml (admin_password) first, or delete it to bootstrap via RCAM_ADMIN_PASSWORD
 cargo run --release
-# open http://localhost:8080 (default password comes from RCAM_ADMIN_PASSWORD or "admin")
+# open http://localhost:8080
 ```
 
 </details>
@@ -108,7 +110,7 @@ cargo run --release
 |--------------|---------|---------|
 | `RCAM_CONFIG` | `./config.toml` | Path to optional TOML config file (falls back to defaults if absent) |
 | `RCAM_ADMIN_PASSWORD` | `admin` | Initial `admin` password when no `config.toml` exists and `users` is empty |
-| `RUST_LOG` | `info` | Log filter (e.g. `rcam=debug,info`) |
+| `RUST_LOG` | `rcam=info,tower_http=warn` | Log filter (e.g. `rcam=debug,info`) |
 
 <details>
 <summary><strong>Full <code>config.toml</code> keys &amp; RBAC notes</strong></summary>

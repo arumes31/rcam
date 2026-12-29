@@ -65,7 +65,7 @@ Public routes: `/hooks/{token}`, `/hooks/camera/{token}`, `/io/{token}`, `/livec
 - `POST /hooks/{token}`, `POST /hooks/camera/{token}`
 - `GET /api/notifications`
 - `PUT /api/notifications/email|push|sms`, `POST /api/notifications/email|push|sms/test`
-- `GET|POST /api/notifications/webhooks`, `PUT|DELETE /api/notifications/webhooks/{id}`, `POST /api/notifications/webhooks/{id}/test`
+- `POST /api/notifications/webhooks` (list returned via `GET /api/notifications`), `PUT|DELETE /api/notifications/webhooks/{id}`, `POST /api/notifications/webhooks/{id}/test`
 - `PUT /api/notifications/rules/{kind}`
 
 ### Modes, Geofences, Auth & Operations

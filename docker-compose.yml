@@ -5,9 +5,10 @@ services:
     ports:
       - "8080:8080"                    # web UI & API port
     environment:
-      RCAM_CONFIG: /etc/rcam/config.toml # optional; defaults apply if missing
-      RCAM_ADMIN_PASSWORD: change-me     # initial admin password (first boot)
+      RCAM_CONFIG: /etc/rcam/config.toml
+      # Used only if /etc/rcam/config.toml is not mounted:
+      # RCAM_ADMIN_PASSWORD: ${RCAM_ADMIN_PASSWORD:?set RCAM_ADMIN_PASSWORD}
     volumes:
       - ./data:/data                   # SQLite DB, recordings, snapshots
-      # - ./docker/config.toml:/etc/rcam/config.toml:ro
+      - ./docker/config.toml:/etc/rcam/config.toml:ro # edit admin_password before first boot
     restart: unless-stopped

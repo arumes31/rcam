@@ -128,9 +128,8 @@ impl MotionManager {
                 break;
             }
             let started = Instant::now();
-            let filter = format!(
-                "fps=2,scale=320:-2,select='gt(scene,{threshold:.4})',metadata=print"
-            );
+            let filter =
+                format!("fps=2,scale=320:-2,select='gt(scene,{threshold:.4})',metadata=print");
             let mut child = match Command::new(&self.ffmpeg_path)
                 .args([
                     "-hide_banner",

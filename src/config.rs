@@ -89,7 +89,10 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        anyhow::ensure!(!self.admin_password.is_empty(), "admin_password must not be empty");
+        anyhow::ensure!(
+            !self.admin_password.is_empty(),
+            "admin_password must not be empty"
+        );
         anyhow::ensure!(self.segment_seconds >= 5, "segment_seconds must be >= 5");
         anyhow::ensure!(
             (5..=300).contains(&self.pre_record_seconds),

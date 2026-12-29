@@ -1,13 +1,20 @@
+mod analytics;
 mod api;
 mod auth;
 mod automation;
+mod cam_ops;
 mod config;
 mod db;
+mod ldap;
 mod media;
+mod media_ops;
 mod motion;
 mod notify;
+mod onvif;
+mod playback_ops;
 mod recorder;
 mod schedule;
+mod system_ops;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

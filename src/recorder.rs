@@ -49,10 +49,40 @@ pub fn desired_mode(cam: &Camera, local: &DateTime<Local>, override_active: bool
 }
 
 struct CamTask {
+    key: String,
     mode: RecordMode,
-    url: String,
     stop: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
+}
+
+/// Everything the recorder needs for one camera. Derived once per second from
+/// the database by `reconcile_once`; changes restart the task.
+#[derive(Debug, Clone)]
+pub struct RecordSpec {
+    pub url: String,
+    pub transport: String,
+    pub mode: RecordMode,
+    pub substream_url: Option<String>,
+    pub dual_recording: bool,
+    pub clip_seconds: u32,
+    pub time_lapse_seconds: Option<u64>,
+    pub vf: Option<String>,
+}
+
+impl RecordSpec {
+    fn key(&self) -> String {
+        format!(
+            "{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            self.url,
+            self.transport,
+            self.mode,
+            self.substream_url,
+            self.dual_recording,
+            self.clip_seconds,
+            self.time_lapse_seconds,
+            self.vf
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,11 +91,16 @@ pub struct MotionWindow {
     pub last: SystemTime,
 }
 
+/// Shared handle for one time-lapse ffmpeg task: (camera id, cancel token, join handle).
+type TimeLapseTask = (String, CancellationToken, tokio::task::JoinHandle<()>);
+
 /// Supervises ffmpeg recording processes per camera:
 /// - Continuous: segmented mp4 straight into `recordings/<cam>/`.
 /// - Motion: 2s ring segments into `prebuffer/<cam>/`; segments inside a motion
 ///   window (first trigger - pre .. last trigger + post) are promoted into
 ///   `recordings/<cam>/`, the rest are discarded.
+/// - Dual recording: optional second stream into `sub_*.mp4` files.
+/// - Time-lapse: periodic JPEG frames under `timelapse/<cam>/`.
 ///
 /// Restarts with exponential backoff, stops on cancel.
 pub struct RecorderManager {
@@ -77,6 +112,7 @@ pub struct RecorderManager {
     db: Arc<Mutex<Connection>>,
     trigger_tx: mpsc::UnboundedSender<Trigger>,
     tasks: Mutex<HashMap<String, CamTask>>,
+    tl_tasks: Mutex<HashMap<String, TimeLapseTask>>,
     windows: Mutex<HashMap<String, MotionWindow>>,
     overrides: Mutex<HashMap<String, Instant>>,
 }
@@ -101,6 +137,7 @@ impl RecorderManager {
             db,
             trigger_tx,
             tasks: Mutex::new(HashMap::new()),
+            tl_tasks: Mutex::new(HashMap::new()),
             windows: Mutex::new(HashMap::new()),
             overrides: Mutex::new(HashMap::new()),
         }
@@ -110,18 +147,23 @@ impl RecorderManager {
         self.data_dir.join("prebuffer").join(camera_id)
     }
 
-    /// Apply the desired per-camera modes (full list). Starts/stops/restarts
+    fn timelapse_dir(&self, camera_id: &str) -> PathBuf {
+        self.data_dir.join("timelapse").join(camera_id)
+    }
+
+    /// Apply the desired per-camera specs (full list). Starts/stops/restarts
     /// tasks as needed and promotes/discards settled ring segments.
-    pub fn reconcile(self: Arc<Self>, desired: &[(String, String, RecordMode)]) {
+    pub fn reconcile(self: Arc<Self>, desired: &[(String, RecordSpec)]) {
         {
             let mut tasks = self.tasks.lock().unwrap();
             let mut remove = Vec::new();
             for (id, task) in tasks.iter() {
-                let want = desired.iter().find(|(c, _, _)| c == id);
-                let keep = match want {
-                    Some((_, url, mode)) => *mode == task.mode && *url == task.url,
-                    None => false,
-                };
+                let keep = desired
+                    .iter()
+                    .find(|(c, _)| c == id)
+                    .is_some_and(|(_, spec)| {
+                        spec.mode != RecordMode::Off && spec.key() == task.key
+                    });
                 if !keep {
                     remove.push(id.clone());
                 }
@@ -135,8 +177,8 @@ impl RecorderManager {
                 }
             }
         }
-        for (id, url, mode) in desired {
-            if *mode == RecordMode::Off {
+        for (id, spec) in desired {
+            if spec.mode == RecordMode::Off {
                 continue;
             }
             let mut tasks = self.tasks.lock().unwrap();
@@ -144,28 +186,87 @@ impl RecorderManager {
                 continue;
             }
             let stop = CancellationToken::new();
-            let task_stop = stop.clone();
             let this = Arc::clone(&self);
             let cam = id.clone();
-            let cam_url = url.clone();
-            let task_mode = *mode;
+            let spec_clone = spec.clone();
+            let stop_task = stop.clone();
             let handle = tokio::spawn(async move {
-                this.run_loop(cam, cam_url, task_mode, task_stop).await;
+                this.run_camera(cam, spec_clone, stop_task).await;
             });
             tasks.insert(
                 id.clone(),
                 CamTask {
-                    mode: *mode,
-                    url: url.clone(),
+                    key: spec.key(),
+                    mode: spec.mode,
                     stop,
                     handle,
                 },
             );
         }
+        // Time-lapse tasks (independent of recording mode, follow recording flag/schedule).
+        let wanted_tl: HashMap<String, (String, u64, Option<String>, String)> = desired
+            .iter()
+            .filter_map(|(id, s)| {
+                if s.mode == RecordMode::Off {
+                    return None;
+                }
+                let secs = s.time_lapse_seconds.filter(|n| *n > 0)?;
+                let key = format!("{}|{}|{}|{:?}", s.url, s.transport, secs, s.vf);
+                Some((
+                    id.clone(),
+                    (
+                        key,
+                        secs,
+                        s.vf.clone(),
+                        format!("{}|{}", s.url, s.transport),
+                    ),
+                ))
+            })
+            .collect();
+        {
+            let mut tl = self.tl_tasks.lock().unwrap();
+            let stale: Vec<String> = tl
+                .iter()
+                .filter(|(id, (key, _, _))| {
+                    wanted_tl
+                        .get(*id)
+                        .is_none_or(|(want_key, ..)| want_key != key)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                if let Some((_, stop, _)) = tl.remove(&id) {
+                    stop.cancel();
+                }
+            }
+        }
+        for (id, (key, secs, vf, url_key)) in wanted_tl {
+            let mut tl = self.tl_tasks.lock().unwrap();
+            if tl.contains_key(&id) {
+                continue;
+            }
+            let (url, transport) = {
+                let spec = desired.iter().find(|(c, _)| c == &id).map(|(_, s)| s);
+                match spec {
+                    Some(s) => (s.url.clone(), s.transport.clone()),
+                    None => continue,
+                }
+            };
+            let _ = url_key;
+            let stop = CancellationToken::new();
+            let this = Arc::clone(&self);
+            let cam = id.clone();
+            let stop_task = stop.clone();
+            let handle = tokio::spawn(async move {
+                this.run_timelapse(cam, url, transport, secs, vf, stop_task)
+                    .await;
+            });
+            tl.insert(id, (key, stop, handle));
+        }
         let motion_ids: Vec<String> = desired
             .iter()
-            .filter(|(_, _, m)| *m == RecordMode::Motion)
-            .map(|(id, _, _)| id.clone())
+            .filter(|(_, s)| s.mode == RecordMode::Motion)
+            .map(|(id, _)| id.clone())
             .collect();
         self.maintain_ring(&motion_ids);
     }
@@ -174,10 +275,12 @@ impl RecorderManager {
     pub fn stop(&self, camera_id: &str) {
         if let Some(task) = self.tasks.lock().unwrap().remove(camera_id) {
             task.stop.cancel();
-            let _ = task.stop;
             if task.mode == RecordMode::Motion {
                 let _ = std::fs::remove_dir_all(self.ring_dir(camera_id));
             }
+        }
+        if let Some((_, stop, _)) = self.tl_tasks.lock().unwrap().remove(camera_id) {
+            stop.cancel();
         }
     }
 
@@ -189,6 +292,11 @@ impl RecorderManager {
         }
         for t in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(5), t.handle).await;
+        }
+        let tl: Vec<(String, TimeLapseTask)> = self.tl_tasks.lock().unwrap().drain().collect();
+        for (_, (_, stop, handle)) in tl {
+            stop.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
     }
 
@@ -240,92 +348,235 @@ impl RecorderManager {
         }
     }
 
-    fn maintain_ring(&self, motion_cams: &[String]) {
+    fn promote_ring_dir(&self, cam: &str, dir: &Path, apply_window: bool) {
         let windows = self.windows.lock().unwrap().clone();
         let now = SystemTime::now();
         let settle = Duration::from_secs(RING_SEGMENT_SECONDS as u64 + 1);
-        for cam in motion_cams {
-            let dir = self.ring_dir(cam);
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("mp4") {
+                continue;
+            }
+            let Some(mtime) = db::file_mtime(&path) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
-                    continue;
-                }
-                let Some(mtime) = db::file_mtime(&path) else {
-                    continue;
-                };
-                if now.duration_since(mtime).map(|d| d < settle).unwrap_or(true) {
-                    continue;
-                }
-                match ring_action(
+            if now
+                .duration_since(mtime)
+                .map(|d| d < settle)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let action = if apply_window {
+                ring_action(
                     mtime,
                     windows.get(cam).copied(),
                     Duration::from_secs(self.pre_seconds),
                     Duration::from_secs(self.post_seconds),
                     now,
-                ) {
-                    RingAction::Promote => {
-                        let name = path.file_name().unwrap().to_string_lossy().to_string();
-                        let dest_dir = self.data_dir.join("recordings").join(cam);
-                        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-                            tracing::warn!(camera = %cam, "ring promote mkdir failed: {e}");
-                            continue;
-                        }
-                        let dest = dest_dir.join(&name);
-                        if dest.exists() {
-                            let _ = std::fs::remove_file(&path);
-                        } else if std::fs::rename(&path, &dest).is_err() {
-                            if std::fs::copy(&path, &dest).is_ok() {
-                                let _ = std::fs::remove_file(&path);
-                            } else {
-                                tracing::debug!(camera = %cam, "ring promote failed for {}", path.display());
-                            }
-                        }
+                )
+            } else {
+                RingAction::Promote
+            };
+            match action {
+                RingAction::Promote => {
+                    let name = path.file_name().unwrap().to_string_lossy().to_string();
+                    let dest_dir = self.data_dir.join("recordings").join(cam);
+                    if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                        tracing::warn!(camera = %cam, "ring promote mkdir failed: {e}");
+                        continue;
                     }
-                    RingAction::Delete => {
+                    let dest = dest_dir.join(&name);
+                    if dest.exists() {
                         let _ = std::fs::remove_file(&path);
+                    } else if std::fs::rename(&path, &dest).is_err() {
+                        if std::fs::copy(&path, &dest).is_ok() {
+                            let _ = std::fs::remove_file(&path);
+                        } else {
+                            tracing::debug!(camera = %cam, "ring promote failed for {}", path.display());
+                        }
                     }
+                }
+                RingAction::Delete => {
+                    let _ = std::fs::remove_file(&path);
                 }
             }
         }
     }
 
-    async fn run_loop(&self, camera_id: String, rtsp_url: String, mode: RecordMode, stop: CancellationToken) {
+    fn maintain_ring(&self, motion_cams: &[String]) {
+        for cam in motion_cams {
+            let base = self.ring_dir(cam);
+            self.promote_ring_dir(cam, &base, true);
+            // Substream ring segments live in `<prebuffer>/<cam>/sub/` and are
+            // promoted as `sub_*.mp4`.
+            self.promote_ring_dir(cam, &base.join("sub"), true);
+        }
+    }
+
+    /// Supervises the main stream plus optional dual/substream recording and
+    /// optional time-lapse for one camera.
+    async fn run_camera(&self, camera_id: String, spec: RecordSpec, stop: CancellationToken) {
+        let sub = if spec.dual_recording {
+            spec.substream_url.clone()
+        } else {
+            None
+        };
+        let main = self.run_loop(
+            camera_id.clone(),
+            "main",
+            spec.url.clone(),
+            spec.transport.clone(),
+            spec.mode,
+            spec.clip_seconds,
+            spec.vf.clone(),
+            stop.clone(),
+        );
+        match sub {
+            Some(sub_url) => {
+                let sub_fut = self.run_loop(
+                    camera_id,
+                    "sub",
+                    sub_url,
+                    spec.transport.clone(),
+                    spec.mode,
+                    spec.clip_seconds,
+                    spec.vf.clone(),
+                    stop.clone(),
+                );
+                tokio::join!(main, sub_fut);
+            }
+            None => main.await,
+        }
+    }
+
+    /// Capture a JPEG time-lapse frame at each interval into
+    /// `<data_dir>/timelapse/<cam>/frame-%08d.jpg`.
+    async fn run_timelapse(
+        &self,
+        camera_id: String,
+        url: String,
+        transport: String,
+        interval_secs: u64,
+        vf: Option<String>,
+        stop: CancellationToken,
+    ) {
+        let dir = self.timelapse_dir(&camera_id);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(camera = %camera_id, "timelapse mkdir failed: {e}");
+            return;
+        }
+        let mut next: u64 = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .strip_prefix("frame-")
+                    .and_then(|s| s.strip_suffix(".jpg"))
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let interval = Duration::from_secs(interval_secs.clamp(1, 3600));
+        loop {
+            if stop.is_cancelled() {
+                break;
+            }
+            match crate::media::capture_snapshot_filtered(
+                &self.ffmpeg_path,
+                &url,
+                &transport,
+                vf.as_deref(),
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    let path = dir.join(format!("frame-{next:08}.jpg"));
+                    if let Err(e) = tokio::fs::write(&path, &bytes).await {
+                        tracing::warn!(camera = %camera_id, "timelapse write failed: {e}");
+                    } else {
+                        next += 1;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(camera = %camera_id, "timelapse capture failed: {e}");
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = stop.cancelled() => break,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_loop(
+        &self,
+        camera_id: String,
+        stream: &'static str,
+        rtsp_url: String,
+        transport: String,
+        mode: RecordMode,
+        clip_seconds: u32,
+        vf: Option<String>,
+        stop: CancellationToken,
+    ) {
+        let is_main = stream == "main";
+        let base_ring = self.ring_dir(&camera_id);
         let dir = if mode == RecordMode::Motion {
-            self.ring_dir(&camera_id)
+            if is_main {
+                base_ring.clone()
+            } else {
+                base_ring.join("sub")
+            }
         } else {
             self.data_dir.join("recordings").join(&camera_id)
         };
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            db::insert_event(
-                &self.db.lock().unwrap(),
-                &camera_id,
-                "recorder_error",
-                Some(&format!("cannot create {}: {e}", dir.display())),
-            )
-            .ok();
+            if is_main {
+                db::insert_event(
+                    &self.db.lock().unwrap(),
+                    &camera_id,
+                    "recorder_error",
+                    Some(&format!("cannot create {}: {e}", dir.display())),
+                )
+                .ok();
+            } else {
+                tracing::warn!(camera = %camera_id, stream, "cannot create {}: {e}", dir.display());
+            }
             return;
         }
+        let clip_secs = if clip_seconds == 0 {
+            self.segment_seconds
+        } else {
+            clip_seconds
+        };
         let seg_secs = if mode == RecordMode::Motion {
             RING_SEGMENT_SECONDS
         } else {
-            self.segment_seconds
+            clip_secs.max(5)
         };
         let mode_label = if mode == RecordMode::Motion {
             "motion ring"
         } else {
             "continuous"
         };
-        db::insert_event(
-            &self.db.lock().unwrap(),
-            &camera_id,
-            "recorder_start",
-            Some(mode_label),
-        )
-        .ok();
+        if is_main {
+            db::insert_event(
+                &self.db.lock().unwrap(),
+                &camera_id,
+                "recorder_start",
+                Some(mode_label),
+            )
+            .ok();
+        }
 
         let mut backoff = Duration::from_secs(1);
         let mut was_lost = false;
@@ -334,30 +585,14 @@ impl RecorderManager {
                 break;
             }
             let started = std::time::Instant::now();
-            let pattern = dir.join("%Y%m%d-%H%M%S.mp4");
+            let pattern = if is_main {
+                dir.join("%Y%m%d-%H%M%S.mp4")
+            } else {
+                dir.join("sub_%Y%m%d-%H%M%S.mp4")
+            };
+            let args = recording_args(&rtsp_url, &transport, seg_secs, vf.as_deref());
             let mut child = Command::new(&self.ffmpeg_path)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "warning",
-                    "-nostdin",
-                    "-rtsp_transport",
-                    "tcp",
-                    "-i",
-                    &rtsp_url,
-                    "-map",
-                    "0",
-                    "-c",
-                    "copy",
-                    "-f",
-                    "segment",
-                    "-segment_time",
-                    &seg_secs.to_string(),
-                    "-reset_timestamps",
-                    "1",
-                    "-strftime",
-                    "1",
-                ])
+                .args(&args)
                 .arg(pattern.to_string_lossy().to_string())
                 .env("TZ", "UTC")
                 .stdin(std::process::Stdio::null())
@@ -371,10 +606,12 @@ impl RecorderManager {
                 Ok(c) => {
                     if was_lost {
                         was_lost = false;
-                        let _ = self.trigger_tx.send(Trigger::CameraEvent {
-                            camera_id: camera_id.clone(),
-                            kind: "camera_resumed".into(),
-                        });
+                        if is_main {
+                            let _ = self.trigger_tx.send(Trigger::CameraEvent {
+                                camera_id: camera_id.clone(),
+                                kind: "camera_resumed".into(),
+                            });
+                        }
                     }
                     if let Some(stderr) = c.stderr.take() {
                         stderr_task = Some(tokio::spawn(async move {
@@ -391,20 +628,24 @@ impl RecorderManager {
                     }
                 }
                 Err(e) => {
-                    db::insert_event(
-                        &self.db.lock().unwrap(),
-                        &camera_id,
-                        "recorder_error",
-                        Some(&format!("ffmpeg spawn failed: {e}")),
-                    )
-                    .ok();
-                    if !was_lost {
-                        let _ = self.trigger_tx.send(Trigger::CameraEvent {
-                            camera_id: camera_id.clone(),
-                            kind: "camera_lost".into(),
-                        });
+                    if is_main {
+                        db::insert_event(
+                            &self.db.lock().unwrap(),
+                            &camera_id,
+                            "recorder_error",
+                            Some(&format!("ffmpeg spawn failed: {e}")),
+                        )
+                        .ok();
+                        if !was_lost {
+                            let _ = self.trigger_tx.send(Trigger::CameraEvent {
+                                camera_id: camera_id.clone(),
+                                kind: "camera_lost".into(),
+                            });
+                        }
+                        // permanent misconfiguration (missing binary): give up
+                        break;
                     }
-                    // permanent misconfiguration (missing binary): give up
+                    tracing::warn!(camera = %camera_id, stream, "substream ffmpeg spawn failed: {e}");
                     break;
                 }
             }
@@ -426,7 +667,7 @@ impl RecorderManager {
                 && let Ok(msg) = t.await
                 && !msg.is_empty()
             {
-                tracing::debug!(camera = %camera_id, "ffmpeg: {msg}");
+                tracing::debug!(camera = %camera_id, stream, "ffmpeg: {msg}");
             }
 
             if stop.is_cancelled() {
@@ -434,25 +675,41 @@ impl RecorderManager {
             }
             if !was_lost {
                 was_lost = true;
-                let _ = self.trigger_tx.send(Trigger::CameraEvent {
-                    camera_id: camera_id.clone(),
-                    kind: "camera_lost".into(),
-                });
+                if is_main {
+                    let _ = self.trigger_tx.send(Trigger::CameraEvent {
+                        camera_id: camera_id.clone(),
+                        kind: "camera_lost".into(),
+                    });
+                }
             }
 
             let ok = matches!(status, Some(s) if s.success());
             let detail = if ok {
-                format!("ffmpeg exited cleanly after {}", started.elapsed().as_secs())
+                format!(
+                    "ffmpeg exited cleanly after {}",
+                    started.elapsed().as_secs()
+                )
             } else {
-                format!("ffmpeg exited (status {status:?}) after {}", started.elapsed().as_secs())
+                format!(
+                    "ffmpeg exited (status {status:?}) after {}",
+                    started.elapsed().as_secs()
+                )
             };
-            db::insert_event(
-                &self.db.lock().unwrap(),
-                &camera_id,
-                if ok { "recorder_exit" } else { "recorder_error" },
-                Some(&detail),
-            )
-            .ok();
+            if is_main {
+                db::insert_event(
+                    &self.db.lock().unwrap(),
+                    &camera_id,
+                    if ok {
+                        "recorder_exit"
+                    } else {
+                        "recorder_error"
+                    },
+                    Some(&detail),
+                )
+                .ok();
+            } else {
+                tracing::debug!(camera = %camera_id, "substream recorder: {detail}");
+            }
 
             // Fast exits (bad URL, auth failure) back off exponentially;
             // sessions that lasted a while reset the backoff.
@@ -466,9 +723,63 @@ impl RecorderManager {
                 _ = stop.cancelled() => break,
             }
         }
-        db::insert_event(&self.db.lock().unwrap(), &camera_id, "recorder_stop", None).ok();
-        tracing::info!(camera = %camera_id, "recorder stopped");
+        if is_main {
+            db::insert_event(&self.db.lock().unwrap(), &camera_id, "recorder_stop", None).ok();
+        }
+        tracing::info!(camera = %camera_id, stream, "recorder stopped");
     }
+}
+
+/// ffmpeg ingest arguments for continuous/motion recording. When a video
+/// filter (`vf`: privacy masks, OSD, fisheye) is configured the stream is
+/// re-encoded; otherwise it is remuxed with `-c copy`.
+pub fn recording_args(
+    rtsp_url: &str,
+    transport: &str,
+    seg_secs: u32,
+    vf: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if rtsp_url.starts_with("rtsp://") {
+        args.push("-rtsp_transport".into());
+        args.push(if transport.eq_ignore_ascii_case("udp") {
+            "udp".into()
+        } else {
+            "tcp".into()
+        });
+    }
+    args.push("-i".into());
+    args.push(rtsp_url.to_string());
+    if let Some(vf) = vf.filter(|v| !v.trim().is_empty()) {
+        args.extend(
+            [
+                "-map", "0:v:0", "-map", "0:a?", "-vf", vf, "-c:v", "libx264", "-preset",
+                "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    } else {
+        args.extend(["-map", "0", "-c", "copy"].iter().map(|s| s.to_string()));
+    }
+    args.extend(
+        [
+            "-f",
+            "segment",
+            "-segment_time",
+            &seg_secs.to_string(),
+            "-reset_timestamps",
+            "1",
+            "-strftime",
+            "1",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,15 +841,49 @@ pub fn scan_camera_recordings(
             .unwrap_or_default()
             .to_string();
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let started = db::started_at_from_filename(&name).unwrap_or_else(|| {
+        let stream = if name.starts_with("sub_") {
+            "sub"
+        } else {
+            "main"
+        };
+        let stem = name.strip_prefix("sub_").unwrap_or(&name);
+        let started = db::started_at_from_filename(stem).unwrap_or_else(|| {
             mtime_rfc3339(&path).unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
         });
         let rel = format!("recordings/{camera_id}/{name}");
-        if db::insert_recording(conn, camera_id, &rel, size, &started)? {
+        // Evidence integrity: hash each segment once, when first indexed.
+        if db::recording_path_exists(conn, &rel)? {
+            continue;
+        }
+        let checksum = file_sha256(&path);
+        if db::insert_recording_full(
+            conn,
+            camera_id,
+            &rel,
+            size,
+            &started,
+            stream,
+            checksum.as_deref(),
+        )? {
             inserted += 1;
         }
     }
     Ok(inserted)
+}
+
+pub fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(hex::encode(h.finalize()))
 }
 
 fn mtime_rfc3339(path: &Path) -> Option<String> {
@@ -589,27 +934,37 @@ mod tests {
         let now = at(200);
         // window.first = base+100s, window.last = base+110s; pre=5, post=10, slack=2
         // promo_from = base+93s, promo_until = base+122s
-        assert_eq!(ring_action(at(92), Some(window), pre, post, now), RingAction::Delete);
-        assert_eq!(ring_action(at(93), Some(window), pre, post, now), RingAction::Promote);
-        assert_eq!(ring_action(at(110), Some(window), pre, post, now), RingAction::Promote);
-        assert_eq!(ring_action(at(122), Some(window), pre, post, now), RingAction::Promote);
-        assert_eq!(ring_action(at(123), Some(window), pre, post, now), RingAction::Delete);
-        assert_eq!(ring_action(at(1100), None, pre, post, now), RingAction::Delete);
+        assert_eq!(
+            ring_action(at(92), Some(window), pre, post, now),
+            RingAction::Delete
+        );
+        assert_eq!(
+            ring_action(at(93), Some(window), pre, post, now),
+            RingAction::Promote
+        );
+        assert_eq!(
+            ring_action(at(110), Some(window), pre, post, now),
+            RingAction::Promote
+        );
+        assert_eq!(
+            ring_action(at(122), Some(window), pre, post, now),
+            RingAction::Promote
+        );
+        assert_eq!(
+            ring_action(at(123), Some(window), pre, post, now),
+            RingAction::Delete
+        );
+        assert_eq!(
+            ring_action(at(1100), None, pre, post, now),
+            RingAction::Delete
+        );
     }
 
     #[test]
     fn motion_episode_dedup_and_expiry() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let conn = Arc::new(StdMutex::new(db::open(Path::new(":memory:")).unwrap()));
-        let mgr = RecorderManager::new(
-            "ffmpeg".into(),
-            300,
-            5,
-            30,
-            std::env::temp_dir(),
-            conn,
-            tx,
-        );
+        let mgr = RecorderManager::new("ffmpeg".into(), 300, 5, 30, std::env::temp_dir(), conn, tx);
         assert!(mgr.note_motion("cam1"));
         assert!(!mgr.note_motion("cam1"));
         assert!(mgr.note_motion("cam2"));
@@ -627,6 +982,31 @@ mod tests {
             schedule: None,
             motion_enabled: false,
             motion_sensitivity: 50,
+            substream_url: None,
+            transport: "tcp".into(),
+            vendor: "generic".into(),
+            group_id: None,
+            quota_gb: None,
+            dual_recording: false,
+            sub_retention_days: None,
+            clip_minutes: None,
+            time_lapse_seconds: None,
+            edge_source: None,
+            osd_show_name: false,
+            osd_show_time: false,
+            osd_show_position: false,
+            osd_position: "top-left".into(),
+            onvif_host: None,
+            onvif_port: None,
+            onvif_username: None,
+            onvif_password: String::new(),
+            onvif_profile_token: None,
+            onvif_events: false,
+            event_token: String::new(),
+            ptz_auto_track: false,
+            analytics_enabled: false,
+            analytics_config: serde_json::json!({}),
+            fisheye_mode: String::new(),
             created_at: String::new(),
         };
         // Tuesday 10:00 local
@@ -645,9 +1025,15 @@ mod tests {
         let mut scheduled = cam.clone();
         scheduled.schedule = Some(sched_digit(0));
         assert_eq!(desired_mode(&scheduled, &local, false), RecordMode::Off);
-        assert_eq!(desired_mode(&scheduled, &local, true), RecordMode::Continuous);
+        assert_eq!(
+            desired_mode(&scheduled, &local, true),
+            RecordMode::Continuous
+        );
         scheduled.schedule = Some(sched_digit(1));
-        assert_eq!(desired_mode(&scheduled, &local, false), RecordMode::Continuous);
+        assert_eq!(
+            desired_mode(&scheduled, &local, false),
+            RecordMode::Continuous
+        );
         scheduled.schedule = Some(sched_digit(2));
         assert_eq!(desired_mode(&scheduled, &local, false), RecordMode::Off);
         scheduled.motion_enabled = true;
@@ -657,7 +1043,10 @@ mod tests {
         assert_eq!(desired_mode(&scheduled, &later, false), RecordMode::Off);
         // invalid-length schedules fall back to continuous
         scheduled.schedule = Some("bad".into());
-        assert_eq!(desired_mode(&scheduled, &local, false), RecordMode::Continuous);
+        assert_eq!(
+            desired_mode(&scheduled, &local, false),
+            RecordMode::Continuous
+        );
     }
 
     #[test]

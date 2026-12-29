@@ -3,7 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14161a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="rcam">
   <title>rcam — Video Management</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -30,8 +37,10 @@
         <button data-tab="events" class="tab">Events</button>
         <button data-tab="rules" class="tab">Rules</button>
         <button data-tab="notifications" class="tab">Notifications</button>
+        <button data-tab="analytics" class="tab">Analytics</button>
         <button data-tab="users" class="tab">Users</button>
         <button data-tab="logs" class="tab">Logs</button>
+        <button data-tab="system" class="tab">System</button>
       </nav>
       <span id="whoami" class="whoami"></span>
       <button id="logout">Sign out</button>
@@ -40,8 +49,57 @@
     <main>
       <!-- Live -->
       <section id="tab-live" class="tab-panel">
+        <div class="toolbar">
+          <label class="inline-label">Layout <select id="live-layout"><option value="">All cameras (auto)</option></select></label>
+          <label class="inline-label">Mode <select id="live-mode"><option value="">—</option></select></label>
+          <span id="live-mode-badge" class="badge hidden"></span>
+          <button id="live-refresh" class="secondary">Refresh</button>
+          <span id="live-status" class="status"></span>
+        </div>
         <div class="live-layout">
-          <div id="live-grid" class="grid"></div>
+          <div>
+            <div id="live-grid" class="grid"></div>
+            <div class="panel" style="margin-top:1rem">
+              <div class="section-head"><h3>I/O channels</h3><button id="io-refresh" class="mini" type="button">Refresh</button></div>
+              <form id="io-form" class="form-grid compact-form">
+                <input type="hidden" id="io-id">
+                <label>Name <input id="io-name" required maxlength="100"></label>
+                <label>Kind
+                  <select id="io-kind"><option value="output">Output (manual trigger)</option><option value="input">Input (webhook)</option></select>
+                </label>
+                <label>Camera (optional) <select id="io-cam"><option value="">—</option></select></label>
+                <label>Webhook URL (optional) <input id="io-url" placeholder="https://example.com/io"></label>
+                <label>State <input id="io-state" type="checkbox"></label>
+                <div class="form-actions"><button type="submit" id="io-save">Add I/O channel</button><button type="button" id="io-cancel" class="secondary hidden">Cancel edit</button><span id="io-status" class="status"></span></div>
+              </form>
+              <table>
+                <thead><tr><th>Name</th><th>Kind</th><th>Camera</th><th>State</th><th>Hook</th><th>Actions</th></tr></thead>
+                <tbody id="io-rows"></tbody>
+              </table>
+            </div>
+            <details class="panel">
+              <summary><strong>Monitor layouts</strong> (custom / alert / group / rotation, up to 100 channels)</summary>
+              <form id="lx-form" class="form-grid compact-form">
+                <input type="hidden" id="lx-id">
+                <label>Name <input id="lx-name" required maxlength="100"></label>
+                <label>Kind
+                  <select id="lx-kind"><option value="custom">Custom</option><option value="rotation">Rotation</option><option value="group">Group</option><option value="alert">Alert</option></select>
+                </label>
+                <label>Columns <input id="lx-cols" type="number" min="1" max="16" value="2"></label>
+                <label>Rows <input id="lx-rows" type="number" min="1" max="16" value="2"></label>
+                <label>Rotation seconds (0 = static) <input id="lx-rotation" type="number" min="0" max="3600" value="0"></label>
+                <label>Group <select id="lx-group"><option value="">—</option></select></label>
+                <label class="full">Alert kinds (comma separated, optional) <input id="lx-alert" placeholder="motion,camera_lost"></label>
+                <div class="full"><div class="hint">Cameras (leave all unchecked to use the group or all cameras)</div><div id="lx-cams" class="perm-grid"></div></div>
+                <div class="form-actions full">
+                  <button type="submit" id="lx-save">Add layout</button>
+                  <button type="button" id="lx-cancel" class="secondary hidden">Cancel edit</button>
+                  <span id="lx-status" class="status"></span>
+                </div>
+              </form>
+              <div id="lx-list" class="cards"></div>
+            </details>
+          </div>
           <aside class="alerts">
             <h3>Alerts</h3>
             <div id="alert-list" class="alert-list"></div>
@@ -54,17 +112,26 @@
         <div class="toolbar">
           <select id="rec-camera"><option value="">All cameras</option></select>
           <button id="rec-refresh">Refresh</button>
+          <button id="rec-merge" class="secondary">Merge selected</button>
+          <button id="rec-verify-all" class="secondary">Verify all checksums</button>
+          <button id="rec-sync" class="secondary">Sync index with disk</button>
+          <span id="rec-sel-info" class="status"></span>
+          <span id="rec-status" class="status"></span>
         </div>
 
         <div id="player-panel" class="panel player-panel hidden">
           <div class="player-head">
             <strong id="player-title"></strong>
             <span id="player-lock-badge" class="badge hidden">locked</span>
+            <span id="player-stream-badge" class="badge hidden">sub</span>
+            <span id="player-protect-badge" class="badge hidden">password</span>
+            <span id="player-archived-badge" class="badge hidden">archived</span>
           </div>
           <div class="video-wrap">
             <video id="rec-player" playsinline></video>
-            <div id="timeline" class="timeline">
+            <div id="timeline" class="timeline" title="Click to seek; Ctrl+wheel or pinch to zoom">
               <div id="timeline-marks"></div>
+              <div id="timeline-window" class="tl-window hidden"></div>
             </div>
           </div>
           <div class="player-controls">
@@ -80,12 +147,71 @@
                 <option value="4">4x</option>
               </select>
             </label>
+            <label>Zoom
+              <select id="tl-zoom">
+                <option value="1">1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+                <option value="8">8x</option>
+                <option value="16">16x</option>
+              </select>
+            </label>
             <span id="player-time">0:00 / 0:00</span>
             <span class="spacer"></span>
             <button id="rec-lock">Lock</button>
+            <button id="rec-verify" class="secondary">Verify checksum</button>
+            <button id="rec-transcode" class="secondary">Transcode…</button>
             <a id="rec-download" class="button" download>Download</a>
             <button id="rec-delete" class="danger">Delete</button>
           </div>
+          <div class="player-controls filter-row">
+            <span class="hint">Image enhancement:</span>
+            <label>Brightness <input id="rec-filter-bright" type="range" min="50" max="200" value="100"></label>
+            <label>Contrast <input id="rec-filter-contrast" type="range" min="50" max="200" value="100"></label>
+            <label>Saturation <input id="rec-filter-sat" type="range" min="0" max="250" value="100"></label>
+            <label>Sharpness <input id="rec-filter-sharp" type="range" min="0" max="200" value="100"></label>
+            <button id="rec-filter-reset" class="mini" type="button">Reset</button>
+          </div>
+          <div class="player-controls download-row">
+            <label>Download watermark <input id="rec-dl-watermark" maxlength="100" placeholder="optional watermark text"></label>
+            <label>Download password <input id="rec-dl-password" type="password" autocomplete="off" placeholder="if protected"></label>
+            <button id="rec-download-opts" class="secondary">Download with options</button>
+            <span id="rec-action-status" class="status"></span>
+          </div>
+          <details class="sub-panel">
+            <summary>Password-protected downloads</summary>
+            <div class="player-controls">
+              <label>Protection password <input id="rec-protect-pw" type="password" autocomplete="new-password" placeholder="4–128 characters"></label>
+              <button id="rec-protect-set" class="secondary">Set password</button>
+              <button id="rec-protect-clear" class="danger">Remove password</button>
+              <span id="rec-protect-status" class="status"></span>
+            </div>
+          </details>
+          <details class="sub-panel">
+            <summary>Transcode / convert</summary>
+            <div class="player-controls">
+              <label>Container <select id="tr-format"><option value="mp4">MP4</option><option value="mkv">MKV</option></select></label>
+              <label>Video <select id="tr-vcodec"><option value="h264">H.264</option><option value="hevc">HEVC</option><option value="copy">Copy</option></select></label>
+              <label>Audio <select id="tr-acodec"><option value="aac">AAC</option><option value="copy">Copy</option><option value="none">None</option></select></label>
+              <label>Height <input id="tr-height" type="number" min="144" max="2160" step="2" placeholder="source"></label>
+              <button id="tr-run" class="secondary">Transcode</button>
+              <span id="tr-status" class="status"></span>
+            </div>
+          </details>
+          <details class="sub-panel" open>
+            <summary>Share links</summary>
+            <div class="player-controls">
+              <label>Password (optional) <input id="share-create-pw" type="password" autocomplete="new-password"></label>
+              <label>Expires (hours, 0 = never) <input id="share-create-hours" type="number" min="0" max="8760" value="24"></label>
+              <label>Max views (0 = unlimited) <input id="share-create-views" type="number" min="0" max="1000000" value="0"></label>
+              <button id="share-create-btn">Create link for this recording</button>
+              <span id="share-status" class="status"></span>
+            </div>
+            <table>
+              <thead><tr><th>Recording</th><th>Link</th><th>Protected</th><th>Expires</th><th>Views</th><th>Created by</th><th>Actions</th></tr></thead>
+              <tbody id="share-rows"></tbody>
+            </table>
+          </details>
           <div class="player-lists">
             <div>
               <h4>Events in clip</h4>
@@ -103,7 +229,7 @@
         </div>
 
         <table>
-          <thead><tr><th>Camera</th><th>Started (UTC)</th><th>Size</th><th>Actions</th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="rec-select-all" title="Select all"></th><th>Camera</th><th>Started (UTC)</th><th>Stream</th><th>Size</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="rec-rows"></tbody>
         </table>
       </section>
@@ -134,6 +260,62 @@
                 <span class="swatch d2"></span> motion-triggered
               </div>
             </div>
+            <details class="full sub-panel">
+              <summary>Streams, recording &amp; device options</summary>
+              <div class="form-grid">
+                <label>Sub-stream URL (dual recording / sub-stream live / time-lapse) <input id="cam-substream" placeholder="rtsp://..."></label>
+                <label>Transport <select id="cam-transport"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+                <label>Vendor preset
+                  <select id="cam-vendor">
+                    <option value="generic">Generic</option>
+                    <option value="onvif">ONVIF</option>
+                    <option value="axis">AXIS</option>
+                    <option value="hikvision">Hikvision</option>
+                    <option value="dahua">Dahua</option>
+                  </select>
+                </label>
+                <label>Camera group <select id="cam-group"><option value="">—</option></select></label>
+                <label>Storage quota (GB, 0 = none) <input id="cam-quota" type="number" min="0" max="1000000" value="0"></label>
+                <label class="check"><input type="checkbox" id="cam-dual"> Dual recording (sub-stream to sub_*.mp4)</label>
+                <label>Sub-stream retention days <input id="cam-subret" type="number" min="0" max="3650" value="0"></label>
+                <label>Clip length (minutes, 0 = default) <input id="cam-clip" type="number" min="0" max="240" value="0"></label>
+                <label>Time-lapse interval (seconds, 0 = off) <input id="cam-tl" type="number" min="0" max="3600" value="0"></label>
+                <label>Edge recording source dir (optional) <input id="cam-edge" placeholder="/mnt/sdcard/DCIM"></label>
+                <label>Fisheye dewarp
+                  <select id="cam-fisheye">
+                    <option value="">Off</option>
+                    <option value="fisheye">Fisheye</option>
+                    <option value="equirect">Equirectangular</option>
+                    <option value="panorama">Panorama</option>
+                  </select>
+                </label>
+              </div>
+            </details>
+            <details class="full sub-panel">
+              <summary>OSD, ONVIF &amp; PTZ</summary>
+              <div class="form-grid">
+                <label class="check"><input type="checkbox" id="cam-osd-name"> OSD: camera name</label>
+                <label class="check"><input type="checkbox" id="cam-osd-time"> OSD: timestamp</label>
+                <label class="check"><input type="checkbox" id="cam-osd-pos-show"> OSD: position label</label>
+                <label>OSD position
+                  <select id="cam-osd-position">
+                    <option value="top-left">Top left</option>
+                    <option value="top-right">Top right</option>
+                    <option value="bottom-left">Bottom left</option>
+                    <option value="bottom-right">Bottom right</option>
+                  </select>
+                </label>
+                <label>ONVIF host <input id="cam-onvif-host" placeholder="192.168.1.50"></label>
+                <label>ONVIF port <input id="cam-onvif-port" type="number" min="1" max="65535" placeholder="80"></label>
+                <label>ONVIF username <input id="cam-onvif-user" autocomplete="off"></label>
+                <label>ONVIF password <input id="cam-onvif-pass" type="password" autocomplete="new-password" placeholder="unchanged"></label>
+                <label>ONVIF profile token <input id="cam-onvif-profile"></label>
+                <label class="check"><input type="checkbox" id="cam-onvif-events"> ONVIF events (pull)</label>
+                <label class="check"><input type="checkbox" id="cam-ptz-track"> PTZ auto-tracking</label>
+                <label class="check"><input type="checkbox" id="cam-analytics"> Analytics enabled</label>
+                <label class="full">Analytics overrides JSON <input id="cam-analytics-config" class="mono" placeholder='{"classes":["person"],"interval_seconds":5}'></label>
+              </div>
+            </details>
             <div class="form-actions full">
               <button type="submit">Save camera</button>
               <button type="button" id="cam-cancel" class="hidden secondary">Cancel edit</button>
@@ -141,10 +323,164 @@
             </div>
           </form>
         </div>
+
+        <div class="panel">
+          <details>
+            <summary><strong>Camera groups</strong></summary>
+            <div class="inline-form" style="margin-top:.5rem">
+              <input id="grp-name" placeholder="Group name" maxlength="100">
+              <input id="grp-desc" placeholder="Description">
+              <button id="grp-add">Add group</button>
+              <span id="grp-status" class="status"></span>
+            </div>
+            <div id="grp-list" class="cards"></div>
+          </details>
+          <details>
+            <summary><strong>Batch add: xlsx/csv import, export, IP scan, ONVIF discovery</strong></summary>
+            <div class="form-grid compact-form" style="margin-top:.5rem">
+              <div>
+                <h4>Import cameras</h4>
+                <input id="cam-import-file" type="file" accept=".xlsx,.csv,.tsv">
+                <label class="check"><input type="checkbox" id="cam-import-dry"> Dry run (validate only)</label>
+                <button id="cam-import-btn" type="button">Import</button>
+                <a id="cam-export-link" class="button secondary" href="#" download>Export xlsx</a>
+              </div>
+              <div>
+                <h4>IP scan</h4>
+                <label>CIDR <input id="cam-scan-cidr" placeholder="192.168.1.0/24"></label>
+                <div class="inline-form">
+                  <input id="cam-scan-start" placeholder="start IP">
+                  <input id="cam-scan-end" placeholder="end IP">
+                </div>
+                <label>Ports (comma separated, default 554,8554) <input id="cam-scan-ports" placeholder="554,8554"></label>
+                <button id="cam-scan-btn" type="button">Scan</button>
+              </div>
+              <div>
+                <h4>ONVIF discovery / registration</h4>
+                <button id="onvif-discover-btn" type="button">Discover (WS-Discovery)</button>
+                <div id="onvif-discover-rows" class="clip-list" style="margin:.4rem 0"></div>
+                <label>Name <input id="onvif-reg-name" maxlength="100"></label>
+                <div class="inline-form">
+                  <input id="onvif-reg-host" placeholder="host">
+                  <input id="onvif-reg-port" type="number" placeholder="80" style="max-width:90px">
+                </div>
+                <div class="inline-form">
+                  <input id="onvif-reg-user" placeholder="username" autocomplete="off">
+                  <input id="onvif-reg-pass" type="password" placeholder="password" autocomplete="new-password">
+                </div>
+                <label>Profile token (optional) <input id="onvif-reg-profile"></label>
+                <label class="check"><input type="checkbox" id="onvif-reg-recording" checked> Recording enabled</label>
+                <button id="onvif-register-btn" type="button">Register ONVIF camera</button>
+                <span id="onvif-register-status" class="status"></span>
+              </div>
+            </div>
+            <pre id="cam-batch-result" class="mono result-box hidden"></pre>
+          </details>
+        </div>
+
         <table>
           <thead><tr><th>Name</th><th>RTSP URL</th><th>Recording</th><th>Motion</th><th>Schedule</th><th>Actions</th></tr></thead>
           <tbody id="cam-rows"></tbody>
         </table>
+
+        <div id="cam-manage" class="panel hidden">
+          <div class="section-head"><h3 id="cm-title">Camera</h3><button id="cm-close" class="mini" type="button">Close</button></div>
+          <div class="form-grid">
+            <details class="sub-panel">
+              <summary>Privacy masks</summary>
+              <div class="form-grid compact-form">
+                <label>Name <input id="cm-mask-name" maxlength="100"></label>
+                <label>x <input id="cm-mask-x" type="number" step="0.01" min="0" max="1" value="0.1"></label>
+                <label>y <input id="cm-mask-y" type="number" step="0.01" min="0" max="1" value="0.1"></label>
+                <label>w <input id="cm-mask-w" type="number" step="0.01" min="0" max="1" value="0.2"></label>
+                <label>h <input id="cm-mask-h" type="number" step="0.01" min="0" max="1" value="0.2"></label>
+                <label class="check"><input type="checkbox" id="cm-mask-dynamic"> Dynamic (only while a person is detected)</label>
+                <label class="check"><input type="checkbox" id="cm-mask-blur"> Blur</label>
+                <div class="form-actions"><button id="cm-mask-add" type="button">Add mask</button></div>
+              </div>
+              <table><thead><tr><th>Name</th><th>Rect</th><th>Mode</th><th></th></tr></thead><tbody id="cm-mask-rows"></tbody></table>
+            </details>
+            <details class="sub-panel">
+              <summary>PTZ control, presets &amp; patrols</summary>
+              <div class="inline-form">
+                <label>Pan <input id="cm-ptz-pan" type="number" step="0.1" value="0"></label>
+                <label>Tilt <input id="cm-ptz-tilt" type="number" step="0.1" value="0"></label>
+                <label>Zoom <input id="cm-ptz-zoom" type="number" step="0.1" value="0"></label>
+                <button id="cm-ptz-move" type="button">Move</button>
+                <button id="cm-ptz-stop" type="button" class="secondary">Stop</button>
+              </div>
+              <label class="check"><input type="checkbox" id="cm-ptz-track"> Auto-tracking</label>
+              <div class="inline-form">
+                <input id="cm-preset-name" placeholder="Preset name" maxlength="100">
+                <input id="cm-preset-pan" type="number" step="0.1" value="0" placeholder="pan" style="max-width:80px">
+                <input id="cm-preset-tilt" type="number" step="0.1" value="0" placeholder="tilt" style="max-width:80px">
+                <input id="cm-preset-zoom" type="number" step="0.1" value="0" placeholder="zoom" style="max-width:80px">
+                <button id="cm-preset-add" type="button">Add preset</button>
+              </div>
+              <div id="cm-preset-rows" class="clip-list"></div>
+              <div class="inline-form">
+                <input id="cm-patrol-name" placeholder="Patrol name" maxlength="100">
+                <input id="cm-patrol-interval" type="number" min="1" max="3600" value="30" placeholder="interval s" style="max-width:110px">
+                <select id="cm-patrol-presets" multiple title="Select presets"></select>
+                <button id="cm-patrol-add" type="button">Add patrol</button>
+              </div>
+              <div id="cm-patrol-rows" class="clip-list"></div>
+              <div id="cm-ptz-status" class="status"></div>
+            </details>
+            <details class="sub-panel">
+              <summary>Analytics zones</summary>
+              <div class="form-grid compact-form">
+                <label>Name <input id="cm-zone-name" maxlength="100"></label>
+                <label>Kind
+                  <select id="cm-zone-kind">
+                    <option value="intrusion">Intrusion</option>
+                    <option value="loitering">Loitering</option>
+                    <option value="crowd">Crowd</option>
+                    <option value="vacancy">Vacancy</option>
+                    <option value="smoke">Smoke</option>
+                    <option value="line">Line</option>
+                    <option value="object">Object</option>
+                    <option value="count">Count</option>
+                  </select>
+                </label>
+                <label>x <input id="cm-zone-x" type="number" step="0.01" min="0" max="1" value="0.1"></label>
+                <label>y <input id="cm-zone-y" type="number" step="0.01" min="0" max="1" value="0.1"></label>
+                <label>w <input id="cm-zone-w" type="number" step="0.01" min="0" max="1" value="0.3"></label>
+                <label>h <input id="cm-zone-h" type="number" step="0.01" min="0" max="1" value="0.3"></label>
+                <label class="full">Params JSON <input id="cm-zone-params" class="mono" placeholder='{"threshold":3}'></label>
+                <div class="form-actions"><button id="cm-zone-add" type="button">Add zone</button></div>
+              </div>
+              <table><thead><tr><th>Name</th><th>Kind</th><th>Rect</th><th>Params</th><th></th></tr></thead><tbody id="cm-zone-rows"></tbody></table>
+            </details>
+            <details class="sub-panel">
+              <summary>Privacy / Phone camera / Broadcast / Time-lapse / Migrate</summary>
+              <h4>Phone-as-camera stream links</h4>
+              <button id="cm-livecam-create" type="button">New phone camera link</button>
+              <div id="cm-livecam-rows" class="clip-list"></div>
+              <h4>Live broadcast (RTMP out)</h4>
+              <div class="inline-form">
+                <input id="cm-bc-url" placeholder="rtmp://a.rtmp.youtube.com/live2/KEY">
+                <button id="cm-bc-start" type="button">Start</button>
+                <button id="cm-bc-stop" type="button" class="secondary">Stop</button>
+              </div>
+              <div id="cm-bc-status" class="status"></div>
+              <h4>Time-lapse frames</h4>
+              <div id="cm-tl-status" class="status"></div>
+              <button id="cm-tl-render" type="button">Render time-lapse video</button>
+              <button id="cm-tl-clear" type="button" class="danger">Clear frames</button>
+              <h4>Migrate camera to another site</h4>
+              <div class="inline-form">
+                <select id="cm-migrate-site"></select>
+                <button id="cm-migrate-btn" type="button">Migrate</button>
+              </div>
+              <div id="cm-migrate-status" class="status"></div>
+              <h4>ONVIF</h4>
+              <button id="cm-probe-btn" type="button">Probe ONVIF device</button>
+              <div id="cm-probe-status" class="status"></div>
+            </details>
+          </div>
+          <div id="cm-manage-status" class="status"></div>
+        </div>
       </section>
 
       <!-- Events -->
@@ -213,6 +549,63 @@
           </form>
         </div>
         <div id="rule-list" class="cards"></div>
+
+        <div class="panel">
+          <h3>Operational modes</h3>
+          <p class="hint">Manually (or API) activated modes; optional schedule auto-activates/clears the mode. Geofences switch modes when evaluated inside/outside a circle.</p>
+          <form id="mode-form" class="form-grid">
+            <input type="hidden" id="mode-id">
+            <label>Name <input id="mode-name" required maxlength="100"></label>
+            <label>Description <input id="mode-desc" maxlength="500"></label>
+            <label class="check full"><input type="checkbox" id="mode-sched-use"> Auto-activate schedule (1 = active, 0 = inactive)</label>
+            <div id="mode-sched-wrap" class="sched-box full hidden">
+              <div class="sched-actions">
+                <button type="button" id="mode-sched-clear">Clear</button>
+                <button type="button" id="mode-sched-all">All active</button>
+              </div>
+              <div id="mode-schedule" class="sched-scroll"></div>
+            </div>
+            <div class="form-actions full">
+              <button type="submit" id="mode-save">Add mode</button>
+              <button type="button" id="mode-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="mode-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>Description</th><th>Active</th><th>Schedule</th><th>Actions</th></tr></thead>
+            <tbody id="mode-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Geofences</h3>
+          <form id="geo-form" class="form-grid">
+            <input type="hidden" id="geo-id">
+            <label>Name <input id="geo-name" required maxlength="100"></label>
+            <label>Latitude <input id="geo-lat" type="number" step="0.000001" min="-90" max="90" value="0"></label>
+            <label>Longitude <input id="geo-lon" type="number" step="0.000001" min="-180" max="180" value="0"></label>
+            <label>Radius (m) <input id="geo-radius" type="number" min="1" max="100000" value="200"></label>
+            <label>Mode inside <select id="geo-inside"><option value="">—</option></select></label>
+            <label>Mode outside <select id="geo-outside"><option value="">—</option></select></label>
+            <label class="check"><input type="checkbox" id="geo-enabled" checked> Enabled</label>
+            <div class="form-actions full">
+              <button type="submit" id="geo-save">Add geofence</button>
+              <button type="button" id="geo-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="geo-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>Center</th><th>Radius</th><th>Inside → mode</th><th>Outside → mode</th><th>Enabled</th><th>Actions</th></tr></thead>
+            <tbody id="geo-rows"></tbody>
+          </table>
+          <h4>Evaluate position</h4>
+          <div class="inline-form">
+            <input id="geo-eval-lat" type="number" step="0.000001" placeholder="latitude">
+            <input id="geo-eval-lon" type="number" step="0.000001" placeholder="longitude">
+            <button id="geo-eval-btn" type="button">Evaluate &amp; switch mode</button>
+            <span id="geo-eval-result" class="status"></span>
+          </div>
+        </div>
       </section>
 
       <!-- Notifications -->
@@ -235,7 +628,7 @@
             <label>From address <input id="email-from" type="email"></label>
             <label>From name <input id="email-from-name"></label>
             <label>Subject prefix <input id="email-prefix" maxlength="100"></label>
-            <label class="check"><input type="checkbox" id="email-attach" checked> Attach snapshot</label>
+            <label class="check"><input id="email-attach" type="checkbox" checked> Attach snapshot</label>
             <label class="full">Recipients (one per line, max 10)
               <textarea id="email-recipients" rows="3"></textarea>
             </label>
@@ -257,6 +650,23 @@
               <button type="submit">Save push</button>
               <button type="button" id="push-test" class="secondary">Send test push</button>
               <span id="push-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>SMS (generic HTTP gateway)</h3>
+          <p class="hint">Sends JSON <span class="mono">{to, message, from, api_key}</span> to your gateway URL; front it with a small adapter for other SMS providers. Recipients one per line or comma separated.</p>
+          <form id="sms-form" class="form-grid">
+            <label class="check"><input type="checkbox" id="sms-enabled"> Enabled</label>
+            <label>Gateway URL <input id="sms-gateway" placeholder="https://sms.example.com/send"></label>
+            <label>API key / bearer (optional) <input id="sms-apikey" type="password" autocomplete="off" placeholder="unchanged"></label>
+            <label>Sender <input id="sms-sender" maxlength="50"></label>
+            <label class="full">Recipients <textarea id="sms-recipients" rows="2"></textarea></label>
+            <div class="form-actions full">
+              <button type="submit">Save SMS</button>
+              <button type="button" id="sms-test" class="secondary">Send test SMS</button>
+              <span id="sms-status" class="status"></span>
             </div>
           </form>
         </div>
@@ -287,6 +697,81 @@
         </div>
       </section>
 
+      <!-- Analytics -->
+      <section id="tab-analytics" class="tab-panel hidden">
+        <div class="panel">
+          <h3>Analytics detector settings</h3>
+          <p class="hint">rcam posts JPEG frames + zone geometry to your pluggable HTTP detector (e.g. a YOLO/face/LPR service) and converts the JSON detections into events, counts, zones and face matches. Leave detector URL empty to disable.</p>
+          <form id="an-form" class="form-grid">
+            <label>Detector URL <input id="an-url" placeholder="http://detector:8080/detect"></label>
+            <label>API key (optional) <input id="an-apikey" type="password" autocomplete="off" placeholder="unchanged"></label>
+            <label>Frame interval (seconds) <input id="an-interval" type="number" min="1" max="3600" value="5"></label>
+            <label>Cooldown (seconds) <input id="an-cooldown" type="number" min="0" max="86400" value="10"></label>
+            <div class="form-actions full">
+              <button type="submit">Save settings</button>
+              <span id="an-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>Face profiles</h3>
+          <p class="hint">Up to 10,000 profiles. Embedding is an optional detector-provided vector string (JSON or comma separated floats) used to match detections carrying a face embedding.</p>
+          <form id="face-form" class="form-grid">
+            <input type="hidden" id="face-id">
+            <label>Name <input id="face-name" required maxlength="100"></label>
+            <label>Note <input id="face-note" maxlength="500"></label>
+            <label>Tags <input id="face-tags" maxlength="200"></label>
+            <label class="full">Embedding (optional) <input id="face-embedding" class="mono" placeholder="[0.12, 0.98, ...]"></label>
+            <div class="form-actions full">
+              <button type="submit" id="face-save">Add face profile</button>
+              <button type="button" id="face-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="face-status" class="status"></span>
+            </div>
+          </form>
+          <div class="inline-form">
+            <input id="face-search" placeholder="Search face profiles">
+            <button id="face-search-btn" type="button" class="secondary">Search</button>
+          </div>
+          <table>
+            <thead><tr><th>Name</th><th>Note</th><th>Tags</th><th>Embedding</th><th>Created</th><th></th></tr></thead>
+            <tbody id="face-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Object / people counting reports</h3>
+          <div class="inline-form">
+            <select id="an-report-cam"><option value="">All cameras</option></select>
+            <label>Days <input id="an-report-days" type="number" min="1" max="366" value="7" style="max-width:90px"></label>
+            <button id="an-report-btn" type="button">Load report</button>
+            <span id="an-report-status" class="status"></span>
+          </div>
+          <table>
+            <thead><tr><th>Day</th><th>Camera</th><th>Kind</th><th>Metric</th><th>Count</th></tr></thead>
+            <tbody id="an-report-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Analytics event search</h3>
+          <div class="inline-form wrap">
+            <input id="an-q" placeholder="Search detail / label / plate / face">
+            <select id="an-kind"><option value="">Any kind</option></select>
+            <select id="an-cam"><option value="">All cameras</option></select>
+            <input id="an-from" placeholder="from ISO (UTC)">
+            <input id="an-to" placeholder="to ISO (UTC)">
+            <input id="an-limit" type="number" min="1" max="1000" value="100" style="max-width:90px">
+            <button id="an-search-btn" type="button">Search</button>
+            <span id="an-search-status" class="status"></span>
+          </div>
+          <table>
+            <thead><tr><th>Time (UTC)</th><th>Camera</th><th>Kind</th><th>Detail</th></tr></thead>
+            <tbody id="an-search-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Users -->
       <section id="tab-users" class="tab-panel hidden">
         <div class="panel">
@@ -304,10 +789,20 @@
               </select>
             </label>
             <label class="check"><input type="checkbox" id="user-enabled" checked> Enabled</label>
+            <label>Auto sign-out after inactivity (minutes, 0 = off) <input id="user-inactivity" type="number" min="0" max="10080" value="0"></label>
+            <label>LDAP distinguished name (optional) <input id="user-ldap" maxlength="500" placeholder="uid=alice,ou=people,dc=example,dc=com"></label>
+            <label class="check full"><input type="checkbox" id="user-sched-use"> Account activation schedule (1 = allowed, 0 = blocked)</label>
+            <div id="user-sched-wrap" class="sched-box full hidden">
+              <div class="sched-actions">
+                <button type="button" id="user-sched-clear">Clear (always active)</button>
+                <button type="button" id="user-sched-all">All active</button>
+              </div>
+              <div id="user-schedule" class="sched-scroll"></div>
+            </div>
             <div class="full">
               <h4>Per-camera permissions</h4>
               <div id="user-perms" class="perm-grid"></div>
-              <p class="hint">Admin and site admin roles can access all cameras automatically.</p>
+              <p class="hint">Admin and site admin roles can access all cameras automatically. Spectators have live/playback/snapshot; recording is ignored for non-managers.</p>
             </div>
             <div class="form-actions full">
               <button type="submit">Save user</button>
@@ -317,7 +812,7 @@
           </form>
         </div>
         <table>
-          <thead><tr><th>Username</th><th>Role</th><th>Enabled</th><th>Permissions</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Username</th><th>Role</th><th>Enabled</th><th>Access</th><th>Permissions</th><th>Actions</th></tr></thead>
           <tbody id="user-rows"></tbody>
         </table>
       </section>
@@ -326,12 +821,236 @@
       <section id="tab-logs" class="tab-panel hidden">
         <div class="toolbar">
           <button id="logs-refresh">Refresh</button>
+          <button id="logs-export-html" class="secondary" type="button">Download HTML</button>
+          <button id="logs-export-xlsx" class="secondary" type="button">Download XLSX</button>
+          <button id="logs-rotate" class="secondary" type="button">Rotate logs now</button>
           <span id="logs-status" class="status"></span>
         </div>
         <table>
           <thead><tr><th>Time (UTC)</th><th>User</th><th>Action</th><th>Detail</th></tr></thead>
           <tbody id="log-rows"></tbody>
         </table>
+      </section>
+
+      <!-- System / operations -->
+      <section id="tab-system" class="tab-panel hidden">
+        <div class="panel">
+          <h3>Server time</h3>
+          <button id="sys-time-btn" type="button" class="secondary">Get server time</button>
+          <span id="sys-time" class="status"></span>
+        </div>
+
+        <div class="panel">
+          <h3>Dual authorization (supervisor elevation)</h3>
+          <p class="hint">When enabled, selected actions return HTTP 202 with a request token and wait for a second user to approve it. The requester retries with the <span class="mono">X-Dual-Auth</span> header (rcam's UI does this automatically after approval). Requesters can never approve their own request.</p>
+          <form id="da-form" class="form-grid">
+            <label class="check"><input type="checkbox" id="da-enabled"> Enabled</label>
+            <label>Approval TTL (minutes) <input id="da-ttl" type="number" min="1" max="1440" value="15"></label>
+            <div class="full chips">
+              <label class="check"><input type="checkbox" class="da-action" value="camera_delete"> camera_delete</label>
+              <label class="check"><input type="checkbox" class="da-action" value="recording_delete"> recording_delete</label>
+              <label class="check"><input type="checkbox" class="da-action" value="user_manage"> user_manage</label>
+              <label class="check"><input type="checkbox" class="da-action" value="config_change"> config_change</label>
+            </div>
+            <div class="form-actions full">
+              <button type="submit">Save dual authorization</button>
+              <span id="da-status" class="status"></span>
+            </div>
+          </form>
+          <div class="section-head" style="margin-top:.75rem">
+            <h4>Requests</h4>
+            <button id="da-refresh" type="button" class="mini">Refresh</button>
+          </div>
+          <table>
+            <thead><tr><th>#</th><th>Requester</th><th>Action</th><th>Status</th><th>Approver</th><th>Created</th><th>Expires</th><th></th></tr></thead>
+            <tbody id="da-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Domain / LDAP integration</h3>
+          <form id="ldap-form" class="form-grid">
+            <label class="check"><input type="checkbox" id="ldap-enabled"> Enabled</label>
+            <label>Server URL <input id="ldap-url" placeholder="ldap://dc.example.com:389 or ldaps://..."></label>
+            <label>Base DN <input id="ldap-base" placeholder="dc=example,dc=com"></label>
+            <label>Bind DN <input id="ldap-bind" placeholder="cn=rcam,ou=services,dc=example,dc=com"></label>
+            <label>Bind password <input id="ldap-password" type="password" autocomplete="new-password" placeholder="unchanged"></label>
+            <label>User filter <input id="ldap-filter" placeholder="(uid={username})"></label>
+            <label>Default role
+              <select id="ldap-role">
+                <option value="spectator">Spectator</option>
+                <option value="manager">Manager</option>
+                <option value="site_admin">Site admin</option>
+                <option value="admin">Admin</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="ldap-provision"> Auto-provision directory users on first login</label>
+            <div class="form-actions full">
+              <button type="submit">Save LDAP settings</button>
+              <span id="ldap-status" class="status"></span>
+            </div>
+          </form>
+          <form id="ldap-test-form" class="inline-form" style="margin-top:.5rem">
+            <input id="ldap-test-user" placeholder="directory username" autocomplete="off">
+            <input id="ldap-test-pass" type="password" placeholder="password" autocomplete="new-password">
+            <button type="submit" type="button" class="secondary" id="ldap-test-btn">Test directory login</button>
+            <span id="ldap-test-status" class="status"></span>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>Multi-site management</h3>
+          <p class="hint">Multi-site hosts with priority failover, version check and camera migration. Priority 0–10000, lower fails over first.</p>
+          <form id="site-form" class="form-grid">
+            <input type="hidden" id="site-id">
+            <label>Name <input id="site-name" required maxlength="100"></label>
+            <label>API URL <input id="site-url" placeholder="https://remote-site:8080" required></label>
+            <label>Bearer token <input id="site-token" type="password" autocomplete="off" placeholder="unchanged"></label>
+            <label>Priority <input id="site-priority" type="number" min="0" max="10000" value="100"></label>
+            <label class="check"><input type="checkbox" id="site-enabled" checked> Enabled</label>
+            <div class="form-actions full">
+              <button type="submit" id="site-save">Add site</button>
+              <button type="button" id="site-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="site-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>API URL</th><th>Priority</th><th>Enabled</th><th>Version</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="site-rows"></tbody>
+          </table>
+          <div class="toolbar" style="margin-top:.5rem">
+            <button id="site-version-check" type="button" class="secondary">Version check all</button>
+            <button id="site-failover" type="button" class="secondary">Show failover order</button>
+            <span id="site-extra-status" class="status"></span>
+          </div>
+          <pre id="site-extra-result" class="mono result-box hidden"></pre>
+        </div>
+
+        <div class="panel">
+          <h3>Backup targets</h3>
+          <p class="hint">Backup config + missing recordings to WebDAV, S3-compatible, Azure Blob (SAS) or rsync. Schedule is an interval in minutes (0 = manual).</p>
+          <form id="bt-form" class="form-grid">
+            <input type="hidden" id="bt-id">
+            <label>Name <input id="bt-name" required maxlength="100"></label>
+            <label>Kind
+              <select id="bt-kind">
+                <option value="webdav">WebDAV</option>
+                <option value="s3">S3-compatible</option>
+                <option value="azure">Azure Blob (SAS)</option>
+                <option value="rsync">rsync (daemon/SSH)</option>
+              </select>
+            </label>
+            <label>Schedule (minutes, 0 = manual) <input id="bt-schedule" type="number" min="0" max="10080" value="0"></label>
+            <label class="check"><input type="checkbox" id="bt-enabled" checked> Enabled</label>
+            <details class="full sub-panel">
+              <summary>Connection settings</summary>
+              <div class="form-grid">
+                <label>WebDAV URL <input id="bt-url" placeholder="https://dav.example.com/rcam"></label>
+                <label>WebDAV username <input id="bt-user" autocomplete="off"></label>
+                <label>WebDAV password <input id="bt-pass" type="password" autocomplete="new-password"></label>
+                <label>S3 endpoint (optional for AWS) <input id="bt-endpoint" placeholder="https://s3.us-east-1.amazonaws.com"></label>
+                <label>S3 region <input id="bt-region" placeholder="us-east-1"></label>
+                <label>S3 bucket <input id="bt-bucket"></label>
+                <label>S3 access key <input id="bt-access" autocomplete="off"></label>
+                <label>S3 secret key <input id="bt-secret" type="password" autocomplete="new-password"></label>
+                <label>Azure account URL <input id="bt-account" placeholder="https://acct.blob.core.windows.net"></label>
+                <label>Azure container <input id="bt-container"></label>
+                <label>Azure SAS token <input id="bt-sas" type="password" autocomplete="off"></label>
+                <label>rsync destination <input id="bt-dest" placeholder="backup@host:/volume/rcam"></label>
+                <label>Object prefix (optional) <input id="bt-prefix" placeholder="rcam"></label>
+              </div>
+            </details>
+            <div class="form-actions full">
+              <button type="submit" id="bt-save">Add backup target</button>
+              <button type="button" id="bt-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="bt-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>Kind</th><th>Schedule</th><th>Enabled</th><th>Last run</th><th>Last status</th><th>Actions</th></tr></thead>
+            <tbody id="bt-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Remote archive rules</h3>
+          <p class="hint">Upload recordings in a local-time window (HH:MM, wraps midnight), matching event kinds (comma separated, empty = all), to a backup target. Optionally delete unlocked local files after upload.</p>
+          <form id="ar-form" class="form-grid">
+            <input type="hidden" id="ar-id">
+            <label>Name <input id="ar-name" required maxlength="100"></label>
+            <label>Camera <select id="ar-cam"><option value="">All cameras</option></select></label>
+            <label>From (HH:MM) <input id="ar-from" placeholder="e.g. 22:00"></label>
+            <label>To (HH:MM) <input id="ar-to" placeholder="e.g. 06:00"></label>
+            <label>Event kinds (comma separated) <input id="ar-kinds" placeholder="motion,person"></label>
+            <label>Backup target <select id="ar-target"></select></label>
+            <label>Schedule (minutes, 0 = manual) <input id="ar-schedule" type="number" min="0" max="10080" value="0"></label>
+            <label class="check"><input type="checkbox" id="ar-delete"> Delete local files after upload</label>
+            <label class="check"><input type="checkbox" id="ar-enabled" checked> Enabled</label>
+            <div class="form-actions full">
+              <button type="submit" id="ar-save">Add archive rule</button>
+              <button type="button" id="ar-cancel" class="secondary hidden">Cancel edit</button>
+              <span id="ar-status" class="status"></span>
+            </div>
+          </form>
+          <table>
+            <thead><tr><th>Name</th><th>Camera</th><th>Window</th><th>Kinds</th><th>Target</th><th>Delete</th><th>Schedule</th><th>Enabled</th><th>Actions</th></tr></thead>
+            <tbody id="ar-rows"></tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h3>Log retention &amp; syslog forwarding</h3>
+          <form id="ls-form" class="form-grid">
+            <label>Retention days <input id="ls-retention" type="number" min="1" max="3650" value="90"></label>
+            <label>Max rows <input id="ls-maxrows" type="number" min="100" max="10000000" value="100000"></label>
+            <label class="check"><input type="checkbox" id="ls-rotate"> Automatic rotation</label>
+            <label class="check"><input type="checkbox" id="ls-syslog"> Syslog forwarding</label>
+            <label>Syslog host <input id="ls-host"></label>
+            <label>Syslog port <input id="ls-port" type="number" min="1" max="65535" value="514"></label>
+            <label>Protocol
+              <select id="ls-proto"><option value="udp">UDP</option><option value="tcp">TCP</option></select>
+            </label>
+            <div class="form-actions full">
+              <button type="submit">Save log settings</button>
+              <button type="button" id="ls-test" class="secondary">Send test syslog message</button>
+              <span id="ls-status" class="status"></span>
+              <span id="ls-test-status" class="status"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="panel">
+          <h3>Interactive maps</h3>
+          <p class="hint">Multi-site, multi-floor maps with camera markers (normalized x/y 0..1 on the floor image).</p>
+          <div class="inline-form">
+            <input id="ms-name" placeholder="Map site name" maxlength="100">
+            <input id="ms-desc" placeholder="Description">
+            <button id="ms-add" type="button">Add map site</button>
+            <span id="ms-status" class="status"></span>
+          </div>
+          <div id="ms-list" class="clip-list"></div>
+          <div class="section-head" style="margin-top:.75rem"><h4>Floors</h4><select id="mf-site"></select></div>
+          <div class="inline-form">
+            <input id="mf-name" placeholder="Floor name" maxlength="100">
+            <input id="mf-level" type="number" value="0" placeholder="level" style="max-width:80px">
+            <input id="mf-image" placeholder="Floor image URL (https://...)">
+            <input id="mf-tile" placeholder="Map tile URL (optional)">
+            <button id="mf-add" type="button">Add floor</button>
+            <span id="mf-status" class="status"></span>
+          </div>
+          <div id="mf-list" class="clip-list"></div>
+          <div class="section-head" style="margin-top:.75rem"><h4>Markers</h4><select id="mm-floor"></select></div>
+          <div class="inline-form wrap">
+            <select id="mm-cam"><option value="">No camera</option></select>
+            <input id="mm-label" placeholder="Label">
+            <input id="mm-x" type="number" step="0.01" min="0" max="1" placeholder="x 0..1" style="max-width:100px">
+            <input id="mm-y" type="number" step="0.01" min="0" max="1" placeholder="y 0..1" style="max-width:100px">
+            <button id="mm-add" type="button">Add marker</button>
+            <span id="mm-status" class="status"></span>
+          </div>
+          <div id="mm-list" class="clip-list"></div>
+          <div id="map-view" class="map-view"></div>
+        </div>
       </section>
     </main>
   </div>

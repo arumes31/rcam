@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcam Phone Camera</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; display: flex; flex-direction: column; align-items: center; min-height: 100vh; }
+    h1 { font-size: 1.1rem; margin: 1rem 0 .5rem; }
+    video { width: 92vw; max-width: 720px; border-radius: 8px; background: #000; transform: scaleX(-1); }
+    .bar { display: flex; gap: .5rem; margin: .8rem 0; }
+    button { padding: .6rem 1.1rem; border-radius: 8px; border: 0; background: #2563eb; color: #fff; font-size: 1rem; }
+    button.stop { background: #dc2626; }
+    button:disabled { opacity: .45; }
+    #status { font-size: .9rem; opacity: .85; min-height: 1.2em; }
+    input { padding: .5rem; border-radius: 8px; border: 1px solid #444; background: #222; color: #eee; }
+  </style>
+</head>
+<body>
+  <h1>rcam Phone Camera</h1>
+  <video id="preview" playsinline muted autoplay></video>
+  <div class="bar">
+    <button id="start">Start streaming</button>
+    <button id="stop" class="stop" disabled>Stop</button>
+  </div>
+  <div class="bar"><input id="fps" type="number" min="1" max="10" value="2" style="width:4rem"> <span style="align-self:center">fps</span></div>
+  <div id="status">Idle. Start streaming, then use the stream URL shown in rcam as an HTTP camera source.</div>
+  <canvas id="canvas" hidden></canvas>
+  <script>
+    const token = location.pathname.split('/').filter(Boolean)[1] || '';
+    const video = document.getElementById('preview');
+    const canvas = document.getElementById('canvas');
+    const statusEl = document.getElementById('status');
+    const startBtn = document.getElementById('start');
+    const stopBtn = document.getElementById('stop');
+    const fpsInput = document.getElementById('fps');
+    let stream = null, timer = null, busy = false;
+    function setStatus(t) { statusEl.textContent = t; }
+    async function start() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus('Camera access requires HTTPS or localhost in this browser.'); return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } }, audio: false });
+      } catch (e) { setStatus('Camera error: ' + e.message); return; }
+      video.srcObject = stream; await video.play().catch(() => {});
+      startBtn.disabled = true; stopBtn.disabled = false;
+      const fps = Math.max(1, Math.min(10, parseInt(fpsInput.value || '2', 10)));
+      timer = setInterval(sendFrame, 1000 / fps);
+      setStatus('Streaming to rcam...');
+    }
+    async function sendFrame() {
+      if (busy || !stream || video.videoWidth === 0) return;
+      busy = true;
+      try {
+        const w = Math.min(1280, video.videoWidth);
+        const h = Math.round(video.videoHeight * (w / video.videoWidth));
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.7));
+        if (blob) {
+          const res = await fetch('/livecam/' + encodeURIComponent(token) + '/frame', { method: 'POST', headers: { 'content-type': 'image/jpeg' }, body: blob });
+          if (!res.ok) setStatus('Upload failed: HTTP ' + res.status);
+        }
+      } catch (e) { setStatus('Upload error: ' + e.message); }
+      busy = false;
+    }
+    function stop() {
+      if (timer) clearInterval(timer); timer = null;
+      if (stream) stream.getTracks().forEach(t => t.stop()); stream = null;
+      video.srcObject = null; startBtn.disabled = false; stopBtn.disabled = true;
+      setStatus('Stopped.');
+    }
+    startBtn.onclick = start;
+    stopBtn.onclick = stop;
+    if (!token) setStatus('Missing stream token.');
+  </script>
+</body>
+</html>

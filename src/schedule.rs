@@ -10,7 +10,8 @@ pub fn validate_schedule(s: &str, max_digit: u8) -> anyhow::Result<()> {
         "schedule must be {SCHEDULE_LEN} digits (7 days x 48 half-hour slots)"
     );
     anyhow::ensure!(
-        s.bytes().all(|b| b.is_ascii_digit() && b - b'0' <= max_digit),
+        s.bytes()
+            .all(|b| b.is_ascii_digit() && b - b'0' <= max_digit),
         "schedule digits must be 0..={max_digit}"
     );
     Ok(())

@@ -13,19 +13,49 @@ use crate::media;
 use crate::notify::{self, NotificationPayload};
 use crate::schedule;
 
-pub const CAMERA_EVENT_KINDS: [&str; 5] = [
+pub const CAMERA_EVENT_KINDS: [&str; 20] = [
     "motion",
     "camera_lost",
     "camera_resumed",
     "camera_enabled",
     "camera_disabled",
+    "tamper",
+    "pir",
+    "io_input",
+    "io_output",
+    "person",
+    "vehicle",
+    "plate",
+    "face",
+    "intrusion",
+    "loitering",
+    "crowd",
+    "vacancy",
+    "smoke",
+    "analytics",
+    "edge",
 ];
 
 #[derive(Debug, Clone)]
 pub enum Trigger {
-    Motion { camera_id: String },
-    CameraEvent { camera_id: String, kind: String },
-    Webhook { token: String, payload: Option<Value> },
+    Motion {
+        camera_id: String,
+    },
+    CameraEvent {
+        camera_id: String,
+        kind: String,
+    },
+    /// Generic camera/analytics event with a human detail; fires rules and
+    /// notifications like a built-in event.
+    Event {
+        camera_id: String,
+        kind: String,
+        detail: String,
+    },
+    Webhook {
+        token: String,
+        payload: Option<Value>,
+    },
 }
 
 pub struct Automation {
@@ -93,14 +123,22 @@ pub fn validate_rule(conn: &Connection, input: &RuleInput) -> Result<ValidatedRu
         let kind = a.action_type.trim().to_ascii_lowercase();
         let mut out = RuleAction {
             action_type: kind.clone(),
-            camera_id: a.camera_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+            camera_id: a
+                .camera_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             duration_seconds: None,
             url: None,
             message: None,
         };
         match kind.as_str() {
             "record" => {
-                let cam = out.camera_id.clone().ok_or("record action requires camera_id")?;
+                let cam = out
+                    .camera_id
+                    .clone()
+                    .ok_or("record action requires camera_id")?;
                 if !camera_exists(conn, &cam) {
                     return Err(format!("record action: unknown camera {cam}"));
                 }
@@ -111,7 +149,10 @@ pub fn validate_rule(conn: &Connection, input: &RuleInput) -> Result<ValidatedRu
                 out.duration_seconds = Some(dur);
             }
             "snapshot" => {
-                let cam = out.camera_id.clone().ok_or("snapshot action requires camera_id")?;
+                let cam = out
+                    .camera_id
+                    .clone()
+                    .ok_or("snapshot action requires camera_id")?;
                 if !camera_exists(conn, &cam) {
                     return Err(format!("snapshot action: unknown camera {cam}"));
                 }
@@ -122,7 +163,11 @@ pub fn validate_rule(conn: &Connection, input: &RuleInput) -> Result<ValidatedRu
                 {
                     return Err(format!("notify action: unknown camera {cam}"));
                 }
-                let msg = a.message.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let msg = a
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if let Some(m) = msg {
                     if m.chars().count() > 500 {
                         return Err("notify action: message is too long (max 500)".into());
@@ -288,6 +333,18 @@ impl WorkerState {
                 self.fire_rules(app, "motion", Some(&camera_id), None);
                 self.queue_notification(app, "motion", &camera_id, &cam.name, "Motion detected");
             }
+            Trigger::Event {
+                camera_id,
+                kind,
+                detail,
+            } => {
+                let Some(cam) = load_camera(app, &camera_id) else {
+                    return;
+                };
+                insert_event(app, &camera_id, &kind, Some(&detail));
+                self.fire_rules(app, &kind, Some(&camera_id), None);
+                self.queue_notification(app, &kind, &camera_id, &cam.name, &detail);
+            }
             Trigger::CameraEvent { camera_id, kind } => {
                 if !CAMERA_EVENT_KINDS.contains(&kind.as_str()) {
                     return;
@@ -300,6 +357,8 @@ impl WorkerState {
                     "camera_resumed" => "Connection to camera resumed",
                     "camera_enabled" => "Recording enabled",
                     "camera_disabled" => "Recording disabled",
+                    "io_input" => "I/O input triggered",
+                    "io_output" => "I/O output activated",
                     _ => "Event",
                 };
                 insert_event(app, &camera_id, &kind, Some(detail));
@@ -318,7 +377,9 @@ impl WorkerState {
                     let conn = app.db.lock().unwrap();
                     db::get_rule_by_token(&conn, &token).ok().flatten()
                 }
-                .filter(|r| r.enabled && r.rule_type == 0 && r.triggers.iter().any(|t| t.kind == "webhook"));
+                .filter(|r| {
+                    r.enabled && r.rule_type == 0 && r.triggers.iter().any(|t| t.kind == "webhook")
+                });
                 let Some(rule) = rule else {
                     return;
                 };
@@ -412,7 +473,8 @@ impl WorkerState {
             "record" => {
                 if let Some(cam) = &action.camera_id {
                     let dur = action.duration_seconds.unwrap_or(30).clamp(1, 3600) as u64;
-                    app.recorder.override_continuous(cam, Duration::from_secs(dur));
+                    app.recorder
+                        .override_continuous(cam, Duration::from_secs(dur));
                     tracing::info!(camera = %cam, seconds = dur, "action rule forced recording");
                 }
             }
@@ -473,7 +535,8 @@ impl WorkerState {
                     subject_template: format!("Action rule: {}", rule.name),
                     message_template: body_tpl,
                 };
-                let channels: Vec<String> = notify::CHANNELS.iter().map(|s| s.to_string()).collect();
+                let channels: Vec<String> =
+                    notify::CHANNELS.iter().map(|s| s.to_string()).collect();
                 let app2 = app.clone();
                 tokio::spawn(async move {
                     notify::dispatch(&app2, &channels, payload).await;
@@ -507,7 +570,9 @@ impl WorkerState {
                         system_log(
                             &app2,
                             "action_webhook_failed",
-                            &format!("rule '{rule_name}' ({trigger}, camera {cam:?}) -> {url}: {e}"),
+                            &format!(
+                                "rule '{rule_name}' ({trigger}, camera {cam:?}) -> {url}: {e}"
+                            ),
                         );
                     }
                 });
@@ -531,7 +596,10 @@ impl WorkerState {
         let Some(rule) = rule else {
             return;
         };
-        if !rule.enabled || rule.channels.is_empty() || !schedule::allowed_at(&rule.schedule, &Local::now()) {
+        if !rule.enabled
+            || rule.channels.is_empty()
+            || !schedule::allowed_at(&rule.schedule, &Local::now())
+        {
             return;
         }
         if rule.min_interval <= 0 {
@@ -674,7 +742,10 @@ mod tests {
         };
         assert!(validate_rule(&conn, &base).is_ok());
 
-        let mut no_actions = RuleInput { actions: vec![], ..base };
+        let mut no_actions = RuleInput {
+            actions: vec![],
+            ..base
+        };
         assert!(validate_rule(&conn, &no_actions).is_err());
         no_actions.actions = vec![snapshot_action("cam1"); 6];
         assert!(validate_rule(&conn, &no_actions).is_err());

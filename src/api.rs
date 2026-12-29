@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
@@ -16,8 +16,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::auth::{
-    self, hash_password, require_auth, AuthUser, Role, TokenStore, PRIV_ALL, PRIV_LIVE,
-    PRIV_PLAYBACK, PRIV_RECORD, PRIV_SNAPSHOT,
+    self, AuthUser, PRIV_ALL, PRIV_LIVE, PRIV_PLAYBACK, PRIV_RECORD, PRIV_SNAPSHOT, Role,
+    TokenStore, hash_password, require_auth,
 };
 use crate::automation::{self, RuleInput, Trigger};
 use crate::config::Config;
@@ -27,10 +27,10 @@ use crate::db::{
 use crate::media;
 use crate::motion::MotionManager;
 use crate::notify;
-use crate::recorder::{desired_mode, scan_camera_recordings, RecorderManager};
+use crate::recorder::{RecorderManager, desired_mode, scan_camera_recordings};
 use crate::schedule;
 
-const SECRET_MASK: &str = "********";
+pub(crate) const SECRET_MASK: &str = "********";
 
 pub struct AppState {
     pub cfg: Config,
@@ -40,6 +40,10 @@ pub struct AppState {
     pub motion: Arc<MotionManager>,
     pub automation: automation::Automation,
     pub http: reqwest::Client,
+    /// Latest JPEG frame pushed per phone camera token.
+    pub livecam_frames: Mutex<std::collections::HashMap<String, (Vec<u8>, std::time::Instant)>>,
+    /// Active RTMP/RTMPS relays keyed by camera id.
+    pub broadcasts: Mutex<std::collections::HashMap<String, crate::media_ops::Broadcast>>,
 }
 
 impl AppState {
@@ -80,6 +84,8 @@ impl AppState {
                 motion,
                 automation,
                 http,
+                livecam_frames: Mutex::new(std::collections::HashMap::new()),
+                broadcasts: Mutex::new(std::collections::HashMap::new()),
             }),
             rx,
         ))
@@ -88,6 +94,7 @@ impl AppState {
 
 // ---- errors ----
 
+#[derive(Debug)]
 pub enum ApiError {
     NotFound(String),
     BadRequest(String),
@@ -111,6 +118,12 @@ impl From<rusqlite::Error> for ApiError {
 
 impl From<std::io::Error> for ApiError {
     fn from(e: std::io::Error) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
         ApiError::Internal(e.into())
     }
 }
@@ -139,7 +152,7 @@ type ApiResult<T> = std::result::Result<T, ApiError>;
 
 // ---- shared helpers ----
 
-fn bad(msg: impl Into<String>) -> ApiError {
+pub(crate) fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::BadRequest(msg.into())
 }
 
@@ -162,13 +175,13 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-fn log_op(conn: &Connection, username: &str, action: &str, detail: Option<&str>) {
+pub(crate) fn log_op(conn: &Connection, username: &str, action: &str, detail: Option<&str>) {
     if let Err(e) = db::log_system(conn, username, action, detail) {
         tracing::warn!("system log write failed: {e}");
     }
 }
 
-fn require_cap(_user: &AuthUser, ok: bool, what: &str) -> ApiResult<()> {
+pub(crate) fn require_cap(_user: &AuthUser, ok: bool, what: &str) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
@@ -179,20 +192,22 @@ fn require_cap(_user: &AuthUser, ok: bool, what: &str) -> ApiResult<()> {
 }
 
 /// Camera must exist and the caller must hold at least one privilege bit on it.
-fn require_camera_access(conn: &Connection, user: &AuthUser, camera_id: &str) -> ApiResult<()> {
+pub(crate) fn require_camera_access(
+    conn: &Connection,
+    user: &AuthUser,
+    camera_id: &str,
+) -> ApiResult<()> {
     if db::get_camera(conn, camera_id)?.is_none() {
         return Err(ApiError::NotFound("camera not found".into()));
     }
     if auth::privilege_for(conn, user, camera_id) == 0 {
-        return Err(ApiError::Forbidden(
-            "no permission for this camera".into(),
-        ));
+        return Err(ApiError::Forbidden("no permission for this camera".into()));
     }
     Ok(())
 }
 
 /// Camera must exist and the caller's privilege mask must include `bit`.
-fn require_camera_priv(
+pub(crate) fn require_camera_priv(
     conn: &Connection,
     user: &AuthUser,
     camera_id: &str,
@@ -209,11 +224,11 @@ fn require_camera_priv(
     Ok(())
 }
 
-fn valid_http_url(url: &str) -> bool {
+pub(crate) fn valid_http_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://")) && (8..=500).contains(&url.len())
 }
 
-fn mask_secret(s: &str) -> String {
+pub(crate) fn mask_secret(s: &str) -> String {
     if s.is_empty() {
         String::new()
     } else {
@@ -221,7 +236,7 @@ fn mask_secret(s: &str) -> String {
     }
 }
 
-fn merge_secret(incoming: &str, existing: &str) -> String {
+pub(crate) fn merge_secret(incoming: &str, existing: &str) -> String {
     if incoming.is_empty() || incoming == SECRET_MASK {
         existing.to_string()
     } else {
@@ -266,7 +281,51 @@ async fn login(
         .as_ref()
         .map(|u| u.enabled && auth::verify_password(&req.password, &u.password_hash))
         .unwrap_or(false);
-    let Some(user) = user.filter(|_| valid) else {
+    let mut ldap_used = false;
+    let user = if valid {
+        user
+    } else {
+        // Directory (LDAP/LDAPS) fallback when local password auth fails.
+        let ldap_cfg = {
+            let conn = app.db.lock().unwrap();
+            crate::ldap::get_settings(&conn)
+        };
+        let mut found = None;
+        if ldap_cfg.enabled {
+            match crate::ldap::authenticate(&ldap_cfg, username, &req.password).await {
+                Ok(crate::ldap::LdapOutcome::Authenticated(identity)) => {
+                    let conn = app.db.lock().unwrap();
+                    match db::get_user_by_username(&conn, username)? {
+                        Some(u) if u.enabled => {
+                            db::update_user_security(&conn, u.id, None, None, Some(&identity.dn))?;
+                            found = Some(u);
+                        }
+                        Some(_) => {}
+                        None if ldap_cfg.auto_provision => {
+                            let hash = hash_password(&uuid::Uuid::new_v4().to_string())?;
+                            let role =
+                                Role::parse(&ldap_cfg.default_role).unwrap_or(Role::Spectator);
+                            let id = db::insert_user(&conn, username, &hash, role.as_str(), true)?;
+                            db::update_user_security(&conn, id, None, None, Some(&identity.dn))?;
+                            log_op(
+                                &conn,
+                                username,
+                                "ldap_user_provisioned",
+                                Some(&format!("{} ({id})", identity.dn)),
+                            );
+                            found = db::get_user(&conn, id)?;
+                        }
+                        None => {}
+                    }
+                    ldap_used = found.is_some();
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("LDAP login error for {username}: {e}"),
+            }
+        }
+        found
+    };
+    let Some(user) = user.filter(|u| u.enabled) else {
         {
             let conn = app.db.lock().unwrap();
             log_op(&conn, username, "login_failed", None);
@@ -276,12 +335,26 @@ async fn login(
             "invalid username or password".into(),
         ));
     };
+    if !user.activation_schedule.trim().is_empty()
+        && !schedule::allowed_at(&user.activation_schedule, &Local::now())
+    {
+        let conn = app.db.lock().unwrap();
+        log_op(&conn, &user.username, "login_blocked_schedule", None);
+        return Err(ApiError::Forbidden(
+            "account is outside its activation schedule".into(),
+        ));
+    }
     let role = Role::parse(&user.role)
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("user has invalid role")))?;
     let token = app.tokens.issue(user.id);
     {
         let conn = app.db.lock().unwrap();
-        log_op(&conn, &user.username, "login", None);
+        log_op(
+            &conn,
+            &user.username,
+            "login",
+            Some(if ldap_used { "ldap" } else { "local" }),
+        );
     }
     Ok(Json(json!({
         "token": token,
@@ -303,9 +376,7 @@ async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn me(
-    Extension(user): Extension<AuthUser>,
-) -> Json<serde_json::Value> {
+async fn me(Extension(user): Extension<AuthUser>) -> Json<serde_json::Value> {
     Json(json!({
         "id": user.id,
         "username": user.username,
@@ -330,6 +401,54 @@ struct NewCamera {
     motion_enabled: bool,
     #[serde(default = "default_sensitivity")]
     motion_sensitivity: i64,
+    #[serde(default)]
+    substream_url: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    vendor: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    quota_gb: Option<i64>,
+    #[serde(default)]
+    dual_recording: Option<bool>,
+    #[serde(default)]
+    sub_retention_days: Option<i64>,
+    #[serde(default)]
+    clip_minutes: Option<i64>,
+    #[serde(default)]
+    time_lapse_seconds: Option<i64>,
+    #[serde(default)]
+    edge_source: Option<String>,
+    #[serde(default)]
+    osd_show_name: Option<bool>,
+    #[serde(default)]
+    osd_show_time: Option<bool>,
+    #[serde(default)]
+    osd_show_position: Option<bool>,
+    #[serde(default)]
+    osd_position: Option<String>,
+    #[serde(default)]
+    onvif_host: Option<String>,
+    #[serde(default)]
+    onvif_port: Option<i64>,
+    #[serde(default)]
+    onvif_username: Option<String>,
+    #[serde(default)]
+    onvif_password: Option<String>,
+    #[serde(default)]
+    onvif_profile_token: Option<String>,
+    #[serde(default)]
+    onvif_events: Option<bool>,
+    #[serde(default)]
+    ptz_auto_track: Option<bool>,
+    #[serde(default)]
+    analytics_enabled: Option<bool>,
+    #[serde(default)]
+    analytics_config: Option<serde_json::Value>,
+    #[serde(default)]
+    fisheye_mode: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -346,6 +465,129 @@ struct UpdateCamera {
     motion_enabled: Option<bool>,
     #[serde(default)]
     motion_sensitivity: Option<i64>,
+    #[serde(default)]
+    substream_url: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    vendor: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    quota_gb: Option<i64>,
+    #[serde(default)]
+    dual_recording: Option<bool>,
+    #[serde(default)]
+    sub_retention_days: Option<i64>,
+    #[serde(default)]
+    clip_minutes: Option<i64>,
+    #[serde(default)]
+    time_lapse_seconds: Option<i64>,
+    #[serde(default)]
+    edge_source: Option<String>,
+    #[serde(default)]
+    osd_show_name: Option<bool>,
+    #[serde(default)]
+    osd_show_time: Option<bool>,
+    #[serde(default)]
+    osd_show_position: Option<bool>,
+    #[serde(default)]
+    osd_position: Option<String>,
+    #[serde(default)]
+    onvif_host: Option<String>,
+    #[serde(default)]
+    onvif_port: Option<i64>,
+    #[serde(default)]
+    onvif_username: Option<String>,
+    #[serde(default)]
+    onvif_password: Option<String>,
+    #[serde(default)]
+    onvif_profile_token: Option<String>,
+    #[serde(default)]
+    onvif_events: Option<bool>,
+    #[serde(default)]
+    ptz_auto_track: Option<bool>,
+    #[serde(default)]
+    analytics_enabled: Option<bool>,
+    #[serde(default)]
+    analytics_config: Option<serde_json::Value>,
+    #[serde(default)]
+    fisheye_mode: Option<String>,
+}
+
+fn check_source_url(url: &str, what: &str) -> ApiResult<()> {
+    if !media::valid_source_url(url) {
+        return Err(bad(format!(
+            "{what} must start with rtsp://, rtsps://, rtmp://, rtmps://, http:// or https://"
+        )));
+    }
+    if url.len() > 500 {
+        return Err(bad(format!("{what} is too long (max 500)")));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad(format!("{what} must not contain whitespace")));
+    }
+    Ok(())
+}
+
+fn check_transport(v: &str) -> ApiResult<String> {
+    let t = v.trim().to_ascii_lowercase();
+    if t != "tcp" && t != "udp" {
+        return Err(bad("transport must be tcp or udp"));
+    }
+    Ok(t)
+}
+
+fn check_vendor(v: &str) -> ApiResult<String> {
+    let t = v.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Ok("generic".into());
+    }
+    if t.len() > 32
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(bad("vendor must be 1..=32 alphanumeric characters"));
+    }
+    Ok(t)
+}
+
+fn check_fisheye(v: &str) -> ApiResult<String> {
+    let t = v.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    if !matches!(t.as_str(), "fisheye" | "equirect" | "panorama") {
+        return Err(bad(
+            "fisheye_mode must be '', fisheye, equirect or panorama",
+        ));
+    }
+    Ok(t)
+}
+
+fn check_osd_position(v: &str) -> ApiResult<String> {
+    let t = v.trim().to_ascii_lowercase();
+    if !matches!(
+        t.as_str(),
+        "top-left" | "top-right" | "bottom-left" | "bottom-right"
+    ) {
+        return Err(bad(
+            "osd_position must be top-left, top-right, bottom-left or bottom-right",
+        ));
+    }
+    Ok(t)
+}
+
+fn check_analytics_config(v: &serde_json::Value) -> ApiResult<()> {
+    if !v.is_object() {
+        return Err(bad("analytics_config must be a JSON object"));
+    }
+    Ok(())
+}
+
+fn clean_opt_str(v: Option<&str>) -> Option<String> {
+    v.map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 #[derive(serde::Deserialize)]
@@ -379,14 +621,8 @@ async fn add_camera(
     if name.is_empty() || name.chars().count() > 100 {
         return Err(bad("name must be 1..=100 characters"));
     }
-    // shortcut: only rtsp:// ingest is accepted; ffmpeg args assume RTSP.
     let url = req.rtsp_url.trim();
-    if !url.starts_with("rtsp://") {
-        return Err(bad("rtsp_url must start with rtsp://"));
-    }
-    if url.len() > 500 {
-        return Err(bad("rtsp_url is too long (max 500)"));
-    }
+    check_source_url(url, "rtsp_url")?;
     if !(1..=100).contains(&req.motion_sensitivity) {
         return Err(bad("motion_sensitivity must be 1..=100"));
     }
@@ -396,14 +632,100 @@ async fn add_camera(
         return Err(bad("retention_days must be 0..=3650 (0 = global default)"));
     }
     let schedule = normalize_schedule(req.schedule).map_err(bad)?;
+    let substream = clean_opt_str(req.substream_url.as_deref());
+    if let Some(s) = &substream {
+        check_source_url(s, "substream_url")?;
+    }
+    let transport = check_transport(req.transport.as_deref().unwrap_or("tcp"))?;
+    let vendor = check_vendor(req.vendor.as_deref().unwrap_or("generic"))?;
+    let group_id = clean_opt_str(req.group_id.as_deref());
+    if let Some(q) = req.quota_gb
+        && !(0..=1_000_000).contains(&q)
+    {
+        return Err(bad(
+            "quota_gb must be 0..=1000000 (0 = no per-camera quota)",
+        ));
+    }
+    if let Some(d) = req.sub_retention_days
+        && !(0..=3650).contains(&d)
+    {
+        return Err(bad("sub_retention_days must be 0..=3650"));
+    }
+    if let Some(m) = req.clip_minutes
+        && !(0..=240).contains(&m)
+    {
+        return Err(bad("clip_minutes must be 0..=240 (0 = server default)"));
+    }
+    if let Some(t) = req.time_lapse_seconds
+        && !(0..=3600).contains(&t)
+    {
+        return Err(bad("time_lapse_seconds must be 0..=3600 (0 = off)"));
+    }
+    let edge_source = clean_opt_str(req.edge_source.as_deref());
+    if edge_source.as_deref().is_some_and(|s| s.len() > 1000) {
+        return Err(bad("edge_source is too long (max 1000)"));
+    }
+    let osd_position = check_osd_position(req.osd_position.as_deref().unwrap_or("top-left"))?;
+    let onvif_host = clean_opt_str(req.onvif_host.as_deref());
+    let onvif_port = match req.onvif_port {
+        Some(p) if !(0..=65535).contains(&p) => return Err(bad("onvif_port must be 0..=65535")),
+        Some(p) if p > 0 => Some(p),
+        _ => None,
+    };
+    let onvif_username = clean_opt_str(req.onvif_username.as_deref());
+    let onvif_password = req
+        .onvif_password
+        .as_deref()
+        .filter(|p| !p.is_empty() && *p != SECRET_MASK)
+        .unwrap_or("")
+        .to_string();
+    let onvif_profile_token = clean_opt_str(req.onvif_profile_token.as_deref());
+    let analytics_config = req.analytics_config.unwrap_or_else(|| json!({}));
+    check_analytics_config(&analytics_config)?;
+    let fisheye_mode = check_fisheye(req.fisheye_mode.as_deref().unwrap_or(""))?;
     let id = uuid::Uuid::new_v4().to_string();
     let conn = app.db.lock().unwrap();
+    if let Some(g) = &group_id
+        && !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM camera_groups WHERE id = ?1)",
+                rusqlite::params![g],
+                |r| r.get::<_, i64>(0),
+            )?
+            .eq(&1)
+    {
+        return Err(bad("unknown camera group"));
+    }
     db::insert_camera(&conn, &id, name, url, req.recording)?;
     let patch = db::CameraPatch {
         retention_days: req.retention_days.filter(|d| *d > 0).map(Some),
         schedule: schedule.as_deref().map(Some),
         motion_enabled: Some(req.motion_enabled),
         motion_sensitivity: Some(req.motion_sensitivity),
+        substream_url: Some(substream.as_deref()),
+        transport: Some(transport.as_str()),
+        vendor: Some(vendor.as_str()),
+        group_id: Some(group_id.as_deref()),
+        quota_gb: Some(req.quota_gb.filter(|q| *q > 0)),
+        dual_recording: Some(req.dual_recording.unwrap_or(false)),
+        sub_retention_days: Some(req.sub_retention_days.filter(|d| *d > 0)),
+        clip_minutes: Some(req.clip_minutes.filter(|m| *m > 0)),
+        time_lapse_seconds: Some(req.time_lapse_seconds.filter(|t| *t > 0)),
+        edge_source: Some(edge_source.as_deref()),
+        osd_show_name: Some(req.osd_show_name.unwrap_or(false)),
+        osd_show_time: Some(req.osd_show_time.unwrap_or(false)),
+        osd_show_position: Some(req.osd_show_position.unwrap_or(false)),
+        osd_position: Some(osd_position.as_str()),
+        onvif_host: Some(onvif_host.as_deref()),
+        onvif_port: Some(onvif_port),
+        onvif_username: Some(onvif_username.as_deref()),
+        onvif_password: (!onvif_password.is_empty()).then_some(onvif_password.as_str()),
+        onvif_profile_token: Some(onvif_profile_token.as_deref()),
+        onvif_events: Some(req.onvif_events.unwrap_or(false)),
+        ptz_auto_track: Some(req.ptz_auto_track.unwrap_or(false)),
+        analytics_enabled: Some(req.analytics_enabled.unwrap_or(false)),
+        analytics_config: Some(analytics_config),
+        fisheye_mode: Some(fisheye_mode.as_str()),
         ..Default::default()
     };
     db::update_camera(&conn, &id, &patch)?;
@@ -450,11 +772,11 @@ async fn update_camera_handler(
     };
     let url = match req.rtsp_url.as_deref().map(str::trim) {
         Some("") => return Err(bad("rtsp_url must not be empty")),
-        Some(u) if !u.starts_with("rtsp://") => {
-            return Err(bad("rtsp_url must start with rtsp://"));
+        Some(u) => {
+            check_source_url(u, "rtsp_url")?;
+            Some(u)
         }
-        Some(u) if u.len() > 500 => return Err(bad("rtsp_url is too long (max 500)")),
-        other => other,
+        None => None,
     };
     if let Some(d) = req.retention_days
         && !(0..=3650).contains(&d)
@@ -470,8 +792,105 @@ async fn update_camera_handler(
         Some(s) => Some(normalize_schedule(Some(s)).map_err(bad)?),
         None => None,
     };
+    // Null/blank clears nullable fields; omitted (None) leaves them untouched.
+    let substream_patch: Option<Option<String>> = match req.substream_url.as_deref() {
+        None => None,
+        Some(raw) => match clean_opt_str(Some(raw)) {
+            Some(u) => {
+                check_source_url(&u, "substream_url")?;
+                Some(Some(u))
+            }
+            None => Some(None),
+        },
+    };
+    let transport = match req.transport.as_deref() {
+        Some(t) => Some(check_transport(t)?),
+        None => None,
+    };
+    let vendor = match req.vendor.as_deref() {
+        Some(v) => Some(check_vendor(v)?),
+        None => None,
+    };
+    let group_patch: Option<Option<String>> =
+        req.group_id.as_deref().map(|raw| clean_opt_str(Some(raw)));
+    if let Some(q) = req.quota_gb
+        && !(0..=1_000_000).contains(&q)
+    {
+        return Err(bad("quota_gb must be 0..=1_000_000 (0 = none)"));
+    }
+    if let Some(d) = req.sub_retention_days
+        && !(0..=3650).contains(&d)
+    {
+        return Err(bad("sub_retention_days must be 0..=3650"));
+    }
+    if let Some(m) = req.clip_minutes
+        && !(0..=240).contains(&m)
+    {
+        return Err(bad("clip_minutes must be 0..=240 (0 = default)"));
+    }
+    if let Some(t) = req.time_lapse_seconds
+        && !(0..=3600).contains(&t)
+    {
+        return Err(bad("time_lapse_seconds must be 0..=3600 (0 = off)"));
+    }
+    let edge_patch: Option<Option<String>> = match req.edge_source.as_deref() {
+        None => None,
+        Some(raw) => {
+            let cleaned = clean_opt_str(Some(raw));
+            if cleaned.as_deref().is_some_and(|s| s.len() > 1000) {
+                return Err(bad("edge_source is too long (max 1000)"));
+            }
+            Some(cleaned)
+        }
+    };
+    let osd_position = match req.osd_position.as_deref() {
+        Some(p) => Some(check_osd_position(p)?),
+        None => None,
+    };
+    let host_patch: Option<Option<String>> = req
+        .onvif_host
+        .as_deref()
+        .map(|raw| clean_opt_str(Some(raw)));
+    let port_patch = match req.onvif_port {
+        Some(p) if !(0..=65535).contains(&p) => {
+            return Err(bad("onvif_port must be 0..=65535"));
+        }
+        Some(p) => Some((p > 0).then_some(p)),
+        None => None,
+    };
+    let onvif_user_patch: Option<Option<String>> = req
+        .onvif_username
+        .as_deref()
+        .map(|raw| clean_opt_str(Some(raw)));
+    let onvif_token_patch: Option<Option<String>> = req
+        .onvif_profile_token
+        .as_deref()
+        .map(|raw| clean_opt_str(Some(raw)));
+    if let Some(c) = &req.analytics_config {
+        check_analytics_config(c)?;
+    }
+    let fisheye = match req.fisheye_mode.as_deref() {
+        Some(v) => Some(check_fisheye(v)?),
+        None => None,
+    };
     let conn = app.db.lock().unwrap();
     require_camera_access(&conn, &user, &id)?;
+    let existing =
+        db::get_camera(&conn, &id)?.ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
+    if let Some(Some(g)) = &group_patch
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM camera_groups WHERE id = ?1)",
+            rusqlite::params![g],
+            |r| r.get::<_, i64>(0),
+        )? != 1
+    {
+        return Err(bad("unknown camera group"));
+    }
+    // Only patch onvif_password when the request explicitly supplied one.
+    let onvif_pw_value: Option<String> = match req.onvif_password.as_deref() {
+        None => None,
+        Some(raw) => Some(merge_secret(raw, &existing.onvif_password)),
+    };
     let patch = db::CameraPatch {
         name,
         rtsp_url: url,
@@ -479,11 +898,35 @@ async fn update_camera_handler(
         schedule: schedule_patch.as_ref().map(|s| s.as_deref()),
         motion_enabled: req.motion_enabled,
         motion_sensitivity: req.motion_sensitivity,
+        substream_url: substream_patch.as_ref().map(|s| s.as_deref()),
+        transport: transport.as_deref(),
+        vendor: vendor.as_deref(),
+        group_id: group_patch.as_ref().map(|s| s.as_deref()),
+        quota_gb: req.quota_gb.map(|q| (q > 0).then_some(q)),
+        dual_recording: req.dual_recording,
+        sub_retention_days: req.sub_retention_days.map(|d| (d > 0).then_some(d)),
+        clip_minutes: req.clip_minutes.map(|m| (m > 0).then_some(m)),
+        time_lapse_seconds: req.time_lapse_seconds.map(|t| (t > 0).then_some(t)),
+        edge_source: edge_patch.as_ref().map(|s| s.as_deref()),
+        osd_show_name: req.osd_show_name,
+        osd_show_time: req.osd_show_time,
+        osd_show_position: req.osd_show_position,
+        osd_position: osd_position.as_deref(),
+        onvif_host: host_patch.as_ref().map(|s| s.as_deref()),
+        onvif_port: port_patch,
+        onvif_username: onvif_user_patch.as_ref().map(|s| s.as_deref()),
+        onvif_password: onvif_pw_value.as_deref(),
+        onvif_profile_token: onvif_token_patch.as_ref().map(|s| s.as_deref()),
+        onvif_events: req.onvif_events,
+        ptz_auto_track: req.ptz_auto_track,
+        analytics_enabled: req.analytics_enabled,
+        analytics_config: req.analytics_config.clone(),
+        fisheye_mode: fisheye.as_deref(),
     };
     db::update_camera(&conn, &id, &patch)?;
     log_op(&conn, &user.username, "camera_update", Some(&id));
-    let cam = db::get_camera(&conn, &id)?
-        .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
+    let cam =
+        db::get_camera(&conn, &id)?.ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
     Ok(Json(cam))
 }
 
@@ -524,10 +967,12 @@ async fn set_recording(
             &conn,
             &user.username,
             "camera_recording",
-            Some(&format!("{id}: {}", if req.recording { "on" } else { "off" })),
+            Some(&format!(
+                "{id}: {}",
+                if req.recording { "on" } else { "off" }
+            )),
         );
-        db::get_camera(&conn, &id)?
-            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?
+        db::get_camera(&conn, &id)?.ok_or_else(|| ApiError::NotFound("camera not found".into()))?
     };
     app.automation.send(Trigger::CameraEvent {
         camera_id: id,
@@ -542,21 +987,38 @@ async fn set_recording(
 
 // ---- snapshots & live ----
 
+#[derive(serde::Deserialize)]
+struct StreamQuery {
+    #[serde(default)]
+    stream: Option<String>,
+}
+
 async fn snapshot(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
 ) -> ApiResult<Response> {
-    let url = {
+    let (cam, vf) = {
         let conn = app.db.lock().unwrap();
         require_camera_priv(&conn, &user, &id, PRIV_SNAPSHOT)?;
-        db::get_camera(&conn, &id)?
-            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?
-            .rtsp_url
+        let cam = db::get_camera(&conn, &id)?
+            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
+        let masks = crate::cam_ops::masks_for_camera(&conn, &id).unwrap_or_default();
+        let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &id, 5);
+        let vf = crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active);
+        (cam, vf)
     };
-    let bytes = media::capture_snapshot(&app.cfg.ffmpeg_path, &url)
-        .await
-        .map_err(|e| ApiError::BadGateway(format!("snapshot failed: {e}")))?;
+    let use_sub = q.stream.as_deref() == Some("sub");
+    let url = if use_sub {
+        cam.substream_url.as_deref().unwrap_or(&cam.rtsp_url)
+    } else {
+        cam.rtsp_url.as_str()
+    };
+    let bytes =
+        media::capture_snapshot_filtered(&app.cfg.ffmpeg_path, url, &cam.transport, vf.as_deref())
+            .await
+            .map_err(|e| ApiError::BadGateway(format!("snapshot failed: {e}")))?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "image/jpeg")
         .header(header::CACHE_CONTROL, "no-store")
@@ -569,24 +1031,31 @@ async fn live(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
 ) -> ApiResult<Response> {
-    let url = {
+    let (cam, vf) = {
         let conn = app.db.lock().unwrap();
         require_camera_priv(&conn, &user, &id, PRIV_LIVE)?;
-        let conn_guard = &conn;
-        db::get_camera(conn_guard, &id)?
-            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?
-            .rtsp_url
+        let cam = db::get_camera(&conn, &id)?
+            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
+        let masks = crate::cam_ops::masks_for_camera(&conn, &id).unwrap_or_default();
+        let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &id, 5);
+        let vf = crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active);
+        (cam, vf)
     };
-    let mut child = tokio::process::Command::new(&app.cfg.ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-rtsp_transport",
-            "tcp",
-            "-i",
-            &url,
+    let use_sub = q.stream.as_deref() == Some("sub");
+    let url = if use_sub {
+        cam.substream_url.as_deref().unwrap_or(&cam.rtsp_url)
+    } else {
+        cam.rtsp_url.as_str()
+    };
+    let mut args = media::input_args(url, &cam.transport);
+    args.push("-nostdin".into());
+    if let Some(vf) = vf.as_deref() {
+        args.extend(["-vf".into(), vf.to_string()]);
+    }
+    args.extend(
+        [
             "-map",
             "0:v:0",
             "-an",
@@ -597,7 +1066,26 @@ async fn live(
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
             "pipe:1",
-        ])
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    // Copy with -vf needs re-encoding; filtered live uses ultrafast x264.
+    if vf.is_some() {
+        let pos = args.iter().position(|a| a == "copy").unwrap_or(args.len());
+        args.splice(
+            pos..=pos,
+            [
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                "-tune".to_string(),
+                "zerolatency".to_string(),
+            ],
+        );
+    }
+    let mut child = tokio::process::Command::new(&app.cfg.ffmpeg_path)
+        .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -827,14 +1315,14 @@ async fn status(
     let visible: Vec<&Camera> = cameras
         .iter()
         .filter(|c| {
-            user.role.unrestricted_cameras()
-                || auth::privilege_for(&conn, &user, &c.id) != 0
+            user.role.unrestricted_cameras() || auth::privilege_for(&conn, &user, &c.id) != 0
         })
         .collect();
     let recordings = db::list_recordings(&conn, None, 1)?;
     let events = db::list_events(&conn, None, 1)?;
     let disk = dir_size(&app.cfg.recordings_dir());
     Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "cameras": visible.iter().map(|c| json!({
             "id": c.id, "name": c.name, "recording": c.recording,
             "running": app.recorder.is_running(&c.id),
@@ -972,8 +1460,8 @@ async fn update_rule_handler(
         v.schedule.as_deref(),
     )?;
     log_op(&conn, &user.username, "rule_update", Some(&v.name));
-    let rule = db::get_rule(&conn, id)?
-        .ok_or_else(|| ApiError::NotFound("rule not found".into()))?;
+    let rule =
+        db::get_rule(&conn, id)?.ok_or_else(|| ApiError::NotFound("rule not found".into()))?;
     Ok(Json(rule))
 }
 
@@ -987,7 +1475,12 @@ async fn delete_rule_handler(
     if !db::delete_rule(&conn, id)? {
         return Err(ApiError::NotFound("rule not found".into()));
     }
-    log_op(&conn, &user.username, "rule_delete", Some(&format!("rule {id}")));
+    log_op(
+        &conn,
+        &user.username,
+        "rule_delete",
+        Some(&format!("rule {id}")),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1004,9 +1497,7 @@ async fn webhook_hook(
         let ok = rule
             .as_ref()
             .map(|r| {
-                r.enabled
-                    && r.rule_type == 0
-                    && r.triggers.iter().any(|t| t.kind == "webhook")
+                r.enabled && r.rule_type == 0 && r.triggers.iter().any(|t| t.kind == "webhook")
             })
             .unwrap_or(false);
         if !ok {
@@ -1022,10 +1513,7 @@ async fn webhook_hook(
         )
     };
     app.automation.send(Trigger::Webhook { token, payload });
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({ "accepted": true })),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }
 
 // ---- notifications ----
@@ -1070,11 +1558,13 @@ async fn get_notifications(
     let conn = app.db.lock().unwrap();
     let email = db::get_email_settings(&conn)?;
     let push = db::get_push_settings(&conn)?;
+    let sms = db::get_sms_settings(&conn)?;
     let rules = db::list_notification_rules(&conn)?;
     let webhooks = db::list_webhooks(&conn)?;
     Ok(Json(json!({
         "email": masked_email(&email)?,
         "push": masked_push(&push),
+        "sms": masked_sms(&sms),
         "rules": rules,
         "webhooks": webhooks,
     })))
@@ -1146,6 +1636,64 @@ async fn put_push(
         Some(if cfg.enabled { "enabled" } else { "disabled" }),
     );
     Ok(Json(json!({ "push": masked_push(&cfg) })))
+}
+
+fn masked_sms(sms: &db::SmsSettings) -> serde_json::Value {
+    json!({
+        "enabled": sms.enabled,
+        "gateway_url": sms.gateway_url,
+        "api_key": mask_secret(&sms.api_key),
+        "sender": sms.sender,
+        "recipients": sms.recipients,
+    })
+}
+
+async fn put_sms(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(mut incoming): Json<db::SmsSettings>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_cap(&user, user.role.can_manage_system(), "notifications")?;
+    let conn = app.db.lock().unwrap();
+    let existing = db::get_sms_settings(&conn)?;
+    incoming.api_key = merge_secret(&incoming.api_key, &existing.api_key);
+    let cfg = notify::validate_sms_settings(&incoming).map_err(bad)?;
+    db::set_sms_settings(&conn, &cfg)?;
+    log_op(
+        &conn,
+        &user.username,
+        "notification_sms_update",
+        Some(if cfg.enabled { "enabled" } else { "disabled" }),
+    );
+    Ok(Json(json!({ "sms": masked_sms(&cfg) })))
+}
+
+async fn test_sms(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_cap(&user, user.role.can_manage_system(), "notifications")?;
+    let cfg = {
+        let conn = app.db.lock().unwrap();
+        db::get_sms_settings(&conn)?
+    };
+    match notify::send_test_sms(&app.http, &cfg).await {
+        Ok(()) => {
+            let conn = app.db.lock().unwrap();
+            log_op(&conn, &user.username, "notification_sms_test", Some("ok"));
+            Ok(Json(json!({ "ok": true })))
+        }
+        Err(e) => {
+            let conn = app.db.lock().unwrap();
+            log_op(
+                &conn,
+                &user.username,
+                "notification_sms_test_failed",
+                Some(&e.to_string()),
+            );
+            Err(ApiError::BadGateway(e.to_string()))
+        }
+    }
 }
 
 async fn test_push(
@@ -1236,8 +1784,7 @@ async fn test_webhook_handler(
     require_cap(&user, user.role.can_manage_system(), "notifications")?;
     let wh = {
         let conn = app.db.lock().unwrap();
-        db::get_webhook(&conn, id)?
-            .ok_or_else(|| ApiError::NotFound("webhook not found".into()))?
+        db::get_webhook(&conn, id)?.ok_or_else(|| ApiError::NotFound("webhook not found".into()))?
     };
     let payload = json!({
         "event": "test",
@@ -1302,8 +1849,7 @@ async fn put_notification_rule(
     }
     let sched = req.schedule.trim();
     if !sched.is_empty() {
-        schedule::validate_schedule(sched, 1)
-            .map_err(|e| bad(format!("mute schedule: {e}")))?;
+        schedule::validate_schedule(sched, 1).map_err(|e| bad(format!("mute schedule: {e}")))?;
     }
     let subject = req.subject.trim();
     if subject.chars().count() > 200 {
@@ -1391,6 +1937,30 @@ fn validate_permissions(conn: &Connection, perms: &[Permission]) -> ApiResult<Ve
         .collect())
 }
 
+fn validate_inactivity(minutes: i64) -> ApiResult<i64> {
+    if !(0..=10080).contains(&minutes) {
+        return Err(bad("inactivity_minutes must be 0..=10080"));
+    }
+    Ok(minutes)
+}
+
+fn validate_activation_schedule(raw: &str) -> ApiResult<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    schedule::validate_schedule(s, 1).map_err(|e| bad(e.to_string()))?;
+    Ok(s.to_string())
+}
+
+fn validate_ldap_dn(raw: &str) -> ApiResult<String> {
+    let s = raw.trim();
+    if s.chars().count() > 500 {
+        return Err(bad("ldap_dn is too long (max 500)"));
+    }
+    Ok(s.to_string())
+}
+
 fn user_json(conn: &Connection, u: &db::User) -> Result<serde_json::Value> {
     let perms = db::list_permissions(conn, u.id)?;
     Ok(json!({
@@ -1399,6 +1969,9 @@ fn user_json(conn: &Connection, u: &db::User) -> Result<serde_json::Value> {
         "role": u.role,
         "enabled": u.enabled,
         "created_at": u.created_at,
+        "activation_schedule": u.activation_schedule,
+        "inactivity_minutes": u.inactivity_minutes,
+        "ldap_dn": u.ldap_dn,
         "permissions": perms,
     }))
 }
@@ -1429,6 +2002,12 @@ struct NewUser {
     enabled: bool,
     #[serde(default)]
     permissions: Vec<Permission>,
+    #[serde(default)]
+    activation_schedule: Option<String>,
+    #[serde(default)]
+    inactivity_minutes: Option<i64>,
+    #[serde(default)]
+    ldap_dn: Option<String>,
 }
 
 async fn add_user(
@@ -1442,6 +2021,16 @@ async fn add_user(
     let role = Role::parse(req.role.trim())
         .ok_or_else(|| bad("role must be admin, site_admin, manager or spectator"))?;
     let hash = hash_password(&password)?;
+    let activation = req
+        .activation_schedule
+        .as_deref()
+        .map(validate_activation_schedule)
+        .transpose()?;
+    let inactivity = req
+        .inactivity_minutes
+        .map(validate_inactivity)
+        .transpose()?;
+    let ldap_dn = req.ldap_dn.as_deref().map(validate_ldap_dn).transpose()?;
     let conn = app.db.lock().unwrap();
     if db::get_user_by_username(&conn, &username)?.is_some() {
         return Err(bad("username already exists"));
@@ -1449,6 +2038,15 @@ async fn add_user(
     let perms = validate_permissions(&conn, &req.permissions)?;
     let id = db::insert_user(&conn, &username, &hash, role.as_str(), req.enabled)?;
     db::set_permissions(&conn, id, &perms)?;
+    if activation.is_some() || inactivity.is_some() || ldap_dn.is_some() {
+        db::update_user_security(
+            &conn,
+            id,
+            activation.as_deref(),
+            inactivity,
+            ldap_dn.as_deref(),
+        )?;
+    }
     log_op(
         &conn,
         &user.username,
@@ -1472,6 +2070,12 @@ struct UpdateUser {
     enabled: Option<bool>,
     #[serde(default)]
     permissions: Option<Vec<Permission>>,
+    #[serde(default)]
+    activation_schedule: Option<String>,
+    #[serde(default)]
+    inactivity_minutes: Option<i64>,
+    #[serde(default)]
+    ldap_dn: Option<String>,
 }
 
 async fn update_user_handler(
@@ -1499,10 +2103,20 @@ async fn update_user_handler(
     };
     let revoke_all;
     let password_changed = password.is_some();
+    let activation = req
+        .activation_schedule
+        .as_deref()
+        .map(validate_activation_schedule)
+        .transpose()?;
+    let inactivity = req
+        .inactivity_minutes
+        .map(validate_inactivity)
+        .transpose()?;
+    let ldap_dn = req.ldap_dn.as_deref().map(validate_ldap_dn).transpose()?;
     {
         let conn = app.db.lock().unwrap();
-        let target = db::get_user(&conn, id)?
-            .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        let target =
+            db::get_user(&conn, id)?.ok_or_else(|| ApiError::NotFound("user not found".into()))?;
         if id == user.id {
             if req.enabled == Some(false) {
                 return Err(bad("you cannot disable your own account"));
@@ -1516,8 +2130,7 @@ async fn update_user_handler(
         let role_str = role.as_ref().map(|r| r.as_str());
         let removes_admin = target.enabled
             && target.role == "admin"
-            && (req.enabled == Some(false)
-                || role_str.is_some_and(|r| r != "admin"));
+            && (req.enabled == Some(false) || role_str.is_some_and(|r| r != "admin"));
         if removes_admin && db::count_enabled_admins_except(&conn, id)? == 0 {
             return Err(bad("cannot remove the last enabled admin"));
         }
@@ -1542,6 +2155,15 @@ async fn update_user_handler(
         if let Some(p) = perms {
             db::set_permissions(&conn, id, &p)?;
         }
+        if activation.is_some() || inactivity.is_some() || ldap_dn.is_some() {
+            db::update_user_security(
+                &conn,
+                id,
+                activation.as_deref(),
+                inactivity,
+                ldap_dn.as_deref(),
+            )?;
+        }
         log_op(
             &conn,
             &user.username,
@@ -1564,8 +2186,8 @@ async fn update_user_handler(
         }
     }
     let conn = app.db.lock().unwrap();
-    let updated = db::get_user(&conn, id)?
-        .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+    let updated =
+        db::get_user(&conn, id)?.ok_or_else(|| ApiError::NotFound("user not found".into()))?;
     Ok(Json(user_json(&conn, &updated)?))
 }
 
@@ -1580,8 +2202,8 @@ async fn delete_user_handler(
     }
     {
         let conn = app.db.lock().unwrap();
-        let target = db::get_user(&conn, id)?
-            .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        let target =
+            db::get_user(&conn, id)?.ok_or_else(|| ApiError::NotFound("user not found".into()))?;
         if target.role == "admin" && db::count_enabled_admins_except(&conn, id)? == 0 {
             return Err(bad("cannot delete the last admin"));
         }
@@ -1629,15 +2251,37 @@ fn reconcile_once(app: &AppState) {
     let local = Local::now();
     let mut desired_rec = Vec::with_capacity(cameras.len());
     let mut desired_motion = Vec::with_capacity(cameras.len());
-    for cam in &cameras {
-        let mode = desired_mode(cam, &local, app.recorder.override_active(&cam.id));
-        desired_rec.push((cam.id.clone(), cam.rtsp_url.clone(), mode));
-        desired_motion.push((
-            cam.id.clone(),
-            cam.rtsp_url.clone(),
-            cam.recording && cam.motion_enabled,
-            cam.motion_sensitivity,
-        ));
+    {
+        let conn = app.db.lock().unwrap();
+        for cam in &cameras {
+            let mode = desired_mode(cam, &local, app.recorder.override_active(&cam.id));
+            let masks = crate::cam_ops::masks_for_camera(&conn, &cam.id).unwrap_or_default();
+            let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &cam.id, 5);
+            let vf = crate::cam_ops::vf_for_camera(cam, &masks, dyn_active);
+            let clip_seconds = (cam.clip_minutes.filter(|m| *m > 0).map(|m| (m * 60) as u32))
+                .unwrap_or(app.cfg.segment_seconds);
+            let time_lapse_seconds = cam.time_lapse_seconds.filter(|n| *n > 0).map(|n| n as u64);
+            let _ = (clip_seconds, time_lapse_seconds);
+            desired_rec.push((
+                cam.id.clone(),
+                crate::recorder::RecordSpec {
+                    url: cam.rtsp_url.clone(),
+                    transport: cam.transport.clone(),
+                    mode,
+                    substream_url: cam.substream_url.clone(),
+                    dual_recording: cam.dual_recording,
+                    clip_seconds,
+                    time_lapse_seconds,
+                    vf,
+                },
+            ));
+            desired_motion.push((
+                cam.id.clone(),
+                cam.rtsp_url.clone(),
+                cam.recording && cam.motion_enabled,
+                cam.motion_sensitivity,
+            ));
+        }
     }
     Arc::clone(&app.recorder).reconcile(&desired_rec);
     Arc::clone(&app.motion).reconcile(&desired_motion);
@@ -1645,6 +2289,11 @@ fn reconcile_once(app: &AppState) {
 
 pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
     automation::spawn_worker(app.clone(), rx);
+    crate::cam_ops::spawn_worker(app.clone());
+    crate::onvif::spawn_worker(app.clone());
+    crate::media_ops::spawn_worker(app.clone());
+    crate::analytics::spawn_worker(app.clone());
+    crate::system_ops::spawn_workers(app.clone());
 
     // Mode/schedule supervisor: derives recorder modes + motion detectors
     // from the database once per second (also drives ring promotion).
@@ -1665,10 +2314,7 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
         let app = app.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(
-                    app.cfg.scan_interval_seconds.max(1),
-                ))
-                .await;
+                tokio::time::sleep(Duration::from_secs(app.cfg.scan_interval_seconds.max(1))).await;
                 let conn = app.db.lock().unwrap();
                 if let Ok(cameras) = db::list_cameras(&conn) {
                     for cam in cameras {
@@ -1695,17 +2341,23 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
                     continue;
                 };
                 let cutoffs = db::retention_cutoffs(&conn).unwrap_or_default();
-                let mut ids = db::select_expired_by_age(
+                let sub_cutoffs = db::sub_retention_cutoffs(&conn).unwrap_or_default();
+                let quotas = db::quota_cutoffs(&conn).unwrap_or_default();
+                let mut ids = db::select_expired_by_age_streams(
                     &recs,
                     chrono::Utc::now(),
                     app.cfg.retention_days,
                     &cutoffs,
+                    &sub_cutoffs,
                 );
                 if app.cfg.max_storage_gb > 0 {
                     ids.extend(db::select_over_budget(
                         &recs,
                         app.cfg.max_storage_gb.saturating_mul(1024 * 1024 * 1024),
                     ));
+                }
+                if !quotas.is_empty() {
+                    ids.extend(db::select_over_camera_quota(&recs, &quotas));
                 }
                 // orphan rows whose files are gone
                 for r in &recs {
@@ -1726,7 +2378,9 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
                 }
                 match db::delete_recordings_by_id(&conn, &ids) {
                     Ok(n) => {
-                        tracing::info!("retention: removed {n} recording(s), {deleted_files} file(s)")
+                        tracing::info!(
+                            "retention: removed {n} recording(s), {deleted_files} file(s)"
+                        )
                     }
                     Err(e) => tracing::error!("retention cleanup failed: {e}"),
                 }
@@ -1776,6 +2430,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/notifications/email/test", post(test_email))
         .route("/api/notifications/push", put(put_push))
         .route("/api/notifications/push/test", post(test_push))
+        .route("/api/notifications/sms", put(put_sms))
+        .route("/api/notifications/sms/test", post(test_sms))
         .route("/api/notifications/webhooks", post(add_webhook))
         .route(
             "/api/notifications/webhooks/{id}",
@@ -1798,7 +2454,15 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
+        .route("/manifest.json", get(manifest_json))
+        .route("/sw.js", get(service_worker))
+        .route("/icon.svg", get(icon_svg))
         .nest_service("/recordings", recordings_serve)
+        .merge(crate::cam_ops::router())
+        .merge(crate::media_ops::router())
+        .merge(crate::playback_ops::router())
+        .merge(crate::analytics::router())
+        .merge(crate::system_ops::router())
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             require_auth,
@@ -1809,6 +2473,9 @@ pub fn router(app: Arc<AppState>) -> Router {
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
+const MANIFEST_JSON: &str = include_str!("../web/manifest.json");
+const SERVICE_WORKER: &str = include_str!("../web/sw.js");
+const ICON_SVG: &str = include_str!("../web/icon.svg");
 
 async fn index() -> Response {
     Response::builder()
@@ -1828,6 +2495,27 @@ async fn style_css() -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "text/css")
         .body(Body::from(STYLE_CSS))
+        .unwrap()
+}
+
+async fn manifest_json() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/manifest+json")
+        .body(Body::from(MANIFEST_JSON))
+        .unwrap()
+}
+
+async fn service_worker() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(SERVICE_WORKER))
+        .unwrap()
+}
+
+async fn icon_svg() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .body(Body::from(ICON_SVG))
         .unwrap()
 }
 
@@ -1955,11 +2643,13 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let token = v["token"].as_str().unwrap().to_string();
         assert_eq!(v["user"]["role"], "admin");
-        assert!(v["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c == "manage_users"));
+        assert!(
+            v["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "manage_users")
+        );
 
         assert_eq!(
             send(&t.router, "GET", "/api/me", None, None).await.0,
@@ -1978,6 +2668,30 @@ mod tests {
                 .0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn pwa_assets_are_public_with_expected_content_types() {
+        let t = test_app();
+        for (path, ctype, marker) in [
+            (
+                "/manifest.json",
+                "application/manifest+json",
+                "\"start_url\"",
+            ),
+            ("/sw.js", "application/javascript", "rcam-shell"),
+            ("/icon.svg", "image/svg+xml", "<svg"),
+        ] {
+            let (status, headers, body) = send_raw(&t.router, "GET", path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let ct = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.starts_with(ctype), "{path}: {ct}");
+            assert!(String::from_utf8_lossy(&body).contains(marker), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -2004,9 +2718,15 @@ mod tests {
         assert_eq!(cams.as_array().unwrap().len(), 1);
         assert_eq!(cams[0]["id"], c1.as_str());
         assert_eq!(
-            send(&t.router, "GET", &format!("/api/cameras/{c2}"), Some(&viewer), None)
-                .await
-                .0,
+            send(
+                &t.router,
+                "GET",
+                &format!("/api/cameras/{c2}"),
+                Some(&viewer),
+                None
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
         // Spectator lacks live on c1 (only PLAYBACK bit).
@@ -2025,10 +2745,22 @@ mod tests {
 
         {
             let conn = t.app.db.lock().unwrap();
-            db::insert_recording(&conn, &c1, "recordings/c1/a.mp4", 100, "2026-01-01T00:00:00Z")
-                .unwrap();
-            db::insert_recording(&conn, &c2, "recordings/c2/b.mp4", 100, "2026-01-01T00:00:00Z")
-                .unwrap();
+            db::insert_recording(
+                &conn,
+                &c1,
+                "recordings/c1/a.mp4",
+                100,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+            db::insert_recording(
+                &conn,
+                &c2,
+                "recordings/c2/b.mp4",
+                100,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
             db::insert_event(&conn, &c1, "motion", None).unwrap();
             db::insert_event(&conn, &c2, "motion", None).unwrap();
         }
@@ -2104,7 +2836,12 @@ mod tests {
             .0,
             StatusCode::FORBIDDEN
         );
-        for uri in ["/api/rules", "/api/users", "/api/logs", "/api/notifications"] {
+        for uri in [
+            "/api/rules",
+            "/api/users",
+            "/api/logs",
+            "/api/notifications",
+        ] {
             assert_eq!(
                 send(&t.router, "GET", uri, Some(&viewer), None).await.0,
                 StatusCode::FORBIDDEN,
@@ -2124,9 +2861,15 @@ mod tests {
         .await;
         let mgr = login(&t.router, "mgr", "mgrpass123").await;
         assert_eq!(
-            send(&t.router, "GET", &format!("/api/cameras/{c2}"), Some(&mgr), None)
-                .await
-                .0,
+            send(
+                &t.router,
+                "GET",
+                &format!("/api/cameras/{c2}"),
+                Some(&mgr),
+                None
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
         let (s, _) = send(
@@ -2147,10 +2890,7 @@ mod tests {
         let (_, me) = send(&t.router, "GET", "/api/me", Some(&admin), None).await;
         let admin_id = me["id"].as_i64().unwrap();
 
-        for body in [
-            json!({ "enabled": false }),
-            json!({ "role": "manager" }),
-        ] {
+        for body in [json!({ "enabled": false }), json!({ "role": "manager" })] {
             let (s, _) = send(
                 &t.router,
                 "PUT",
@@ -2253,14 +2993,7 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["email"]["password"], SECRET_MASK);
-        let (_, all) = send(
-            &t.router,
-            "GET",
-            "/api/notifications",
-            Some(&admin),
-            None,
-        )
-        .await;
+        let (_, all) = send(&t.router, "GET", "/api/notifications", Some(&admin), None).await;
         assert_eq!(all["email"]["password"], SECRET_MASK);
         for blank in ["", SECRET_MASK] {
             let (s, _) = send(
@@ -2385,7 +3118,7 @@ mod tests {
                 "PUT",
                 "/api/notifications/rules/motion",
                 Some(&admin),
-                Some(json!({ "enabled": true, "channels": ["sms"] }))
+                Some(json!({ "enabled": true, "channels": ["pager"] }))
             )
             .await
             .0,
@@ -2564,7 +3297,7 @@ mod tests {
             json!({ "name": "bad", "rtsp_url": "rtsp://x/y", "schedule": "bad" }),
             json!({ "name": "bad", "rtsp_url": "rtsp://x/y", "motion_sensitivity": 0 }),
             json!({ "name": "bad", "rtsp_url": "rtsp://x/y", "retention_days": 99999 }),
-            json!({ "name": "bad", "rtsp_url": "http://x/y" }),
+            json!({ "name": "bad", "rtsp_url": "ftp://x/y" }),
         ] {
             assert_eq!(
                 send(&t.router, "POST", "/api/cameras", Some(&admin), Some(body))
@@ -2614,6 +3347,1085 @@ mod tests {
         assert!(actions.contains(&"camera_update"));
         assert!(actions.contains(&"rule_delete"));
     }
+
+    async fn send_h(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = match body {
+            Some(v) => b
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        };
+        let res = router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, val)
+    }
+
+    async fn send_raw(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut b = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let res = router
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    type UploadLog = Vec<(String, String, Vec<u8>)>;
+
+    #[derive(Clone, Default)]
+    struct MockState {
+        status_auths: Arc<Mutex<Vec<String>>>,
+        created: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        uploads: Arc<Mutex<UploadLog>>,
+    }
+
+    async fn mock_status(
+        State(st): State<MockState>,
+        headers: HeaderMap,
+    ) -> Json<serde_json::Value> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        st.status_auths.lock().unwrap().push(auth);
+        Json(json!({ "ok": true, "version": "0.0.1" }))
+    }
+
+    async fn mock_create_camera(
+        State(st): State<MockState>,
+        headers: HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let name = body["name"].as_str().unwrap_or("").to_string();
+        st.created.lock().unwrap().push((auth, body));
+        (
+            StatusCode::CREATED,
+            Json(json!({ "id": "remote-cam", "name": name })),
+        )
+    }
+
+    async fn mock_upload(
+        State(st): State<MockState>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        _headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        st.uploads.lock().unwrap().push((
+            method.to_string(),
+            uri.path().to_string(),
+            body.to_vec(),
+        ));
+        if method.as_str() == "PUT" {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        }
+    }
+
+    async fn start_mock() -> (String, MockState) {
+        let st = MockState::default();
+        let app = Router::new()
+            .route("/api/status", get(mock_status))
+            .route("/api/cameras", post(mock_create_camera))
+            .fallback(mock_upload)
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), st)
+    }
+
+    #[tokio::test]
+    async fn time_dual_auth_and_login_guards() {
+        let t = test_app();
+        // Server time is public for device clock sync.
+        let (s, time) = send(&t.router, "GET", "/api/time", None, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(time["now"].is_string());
+        assert!(time["unix"].as_i64().is_some());
+        assert!(time["offset_seconds"].is_i64());
+        assert!(time["timezone"].is_string());
+        assert!(time["ntp"].is_string());
+
+        let admin = login(&t.router, "admin", "adminpass123").await;
+        let (s, status) = send(&t.router, "GET", "/api/status", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+
+        // Activation schedule blocks login outside the window.
+        add_user(
+            &t.router,
+            &admin,
+            json!({
+                "username": "nightowl", "password": "nightpass1", "role": "spectator",
+                "activation_schedule": "0".repeat(336),
+            }),
+        )
+        .await;
+        let (s, v) = send(
+            &t.router,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "nightowl", "password": "nightpass1" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+        // Invalid schedule value is rejected on create.
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/users",
+            Some(&admin),
+            Some(json!({
+                "username": "badsched", "password": "badpass123", "role": "spectator",
+                "activation_schedule": "2".repeat(336),
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // Dual authorization defaults and validation.
+        let (s, cfg) = send(
+            &t.router,
+            "GET",
+            "/api/dual-auth/config",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(cfg["enabled"], false);
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/dual-auth/config",
+            Some(&admin),
+            Some(json!({ "enabled": true, "actions": ["bogus"], "ttl_minutes": 10 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/dual-auth/config",
+            Some(&admin),
+            Some(json!({ "enabled": true, "actions": [], "ttl_minutes": 10 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, cfg) = send(
+            &t.router,
+            "PUT",
+            "/api/dual-auth/config",
+            Some(&admin),
+            Some(json!({ "enabled": true, "actions": ["config_change"], "ttl_minutes": 10 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{cfg}");
+        assert_eq!(cfg["enabled"], true);
+
+        add_user(
+            &t.router,
+            &admin,
+            json!({ "username": "sup", "password": "suppass123", "role": "site_admin" }),
+        )
+        .await;
+        let sup = login(&t.router, "sup", "suppass123").await;
+
+        // Config change opens a pending dual-auth request (202) without executing.
+        let (s, pending) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{pending}");
+        assert_eq!(pending["dual_auth_required"], true);
+        assert_eq!(pending["action"], "config_change");
+        let req_id = pending["request_id"].as_i64().unwrap();
+        let tok = pending["token"].as_str().unwrap().to_string();
+        let (s, modes) = send(&t.router, "GET", "/api/modes", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            modes.as_array().unwrap().len(),
+            0,
+            "mode must not exist yet"
+        );
+
+        // Pending listing never exposes the elevation token.
+        let (s, list) = send(
+            &t.router,
+            "GET",
+            "/api/dual-auth/requests?status=pending",
+            Some(&sup),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!list.to_string().contains(&tok));
+        assert_eq!(list[0]["id"], req_id);
+
+        // Requester cannot approve their own request.
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            &format!("/api/dual-auth/requests/{req_id}/approve"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Still pending until the approver decides.
+        let (s, _) = send_h(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            &[("x-dual-auth", &tok)],
+            Some(json!({ "name": "Home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, approved) = send(
+            &t.router,
+            "POST",
+            &format!("/api/dual-auth/requests/{req_id}/approve"),
+            Some(&sup),
+            Some(json!({ "note": "ok" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["approver_name"], "sup");
+
+        // Retry with the approved token succeeds exactly once.
+        let (s, mode) = send_h(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            &[("x-dual-auth", &tok)],
+            Some(json!({ "name": "Home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{mode}");
+        assert_eq!(mode["name"], "Home");
+        let (s, _) = send_h(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            &[("x-dual-auth", &tok)],
+            Some(json!({ "name": "Away" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "token replay must fail");
+
+        // Reject flow: rejected request can never execute.
+        let (s, pending) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Away" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        let req2 = pending["request_id"].as_i64().unwrap();
+        let tok2 = pending["token"].as_str().unwrap().to_string();
+        let (s, rejected) = send(
+            &t.router,
+            "POST",
+            &format!("/api/dual-auth/requests/{req2}/reject"),
+            Some(&sup),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{rejected}");
+        assert_eq!(rejected["status"], "rejected");
+        let (s, _) = send_h(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            &[("x-dual-auth", &tok2)],
+            Some(json!({ "name": "Away" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // Non-supervisors cannot manage dual-auth or approve.
+        add_user(
+            &t.router,
+            &admin,
+            json!({ "username": "view", "password": "viewpass12", "role": "spectator" }),
+        )
+        .await;
+        let viewer = login(&t.router, "view", "viewpass12").await;
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            "/api/dual-auth/config",
+            Some(&viewer),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/dual-auth/config",
+            Some(&admin),
+            Some(json!({ "enabled": false, "actions": ["config_change"], "ttl_minutes": 10 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn modes_geofences_sites_and_camera_migration() {
+        let t = test_app();
+        let admin = login(&t.router, "admin", "adminpass123").await;
+        let (mock_url, mock) = start_mock().await;
+
+        // Modes CRUD and validation.
+        let (s, home) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Home", "description": "At home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{home}");
+        let home_id = home["id"].as_i64().unwrap();
+        let (s, away) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Away" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{away}");
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/modes",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "schedule": "2".repeat(336) })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, renamed) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/modes/{home_id}"),
+            Some(&admin),
+            Some(json!({ "name": "At Home", "description": "At home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{renamed}");
+        assert_eq!(renamed["name"], "At Home");
+        // Activation.
+        let (s, active) = send(
+            &t.router,
+            "POST",
+            &format!("/api/modes/{home_id}/activate"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(active["active"], true);
+        let (s, active) = send(&t.router, "GET", "/api/modes/active", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(active["mode"]["name"], "At Home");
+
+        // Geofence referencing the renamed mode; invalid mode refs rejected.
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/geofences",
+            Some(&admin),
+            Some(json!({
+                "name": "Bad", "lat": 0.0, "lon": 0.0, "radius_m": 100,
+                "mode_inside": "Nope",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, fence) = send(
+            &t.router,
+            "POST",
+            "/api/geofences",
+            Some(&admin),
+            Some(json!({
+                "name": "Office", "lat": 10.0, "lon": 20.0, "radius_m": 1000.0,
+                "mode_inside": "At Home", "mode_outside": "Away",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{fence}");
+        let fence_id = fence["id"].as_i64().unwrap();
+        // Renaming the mode updates geofence references.
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/modes/{home_id}"),
+            Some(&admin),
+            Some(json!({ "name": "Homebase", "description": "At home" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, fences) = send(&t.router, "GET", "/api/geofences", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(fences[0]["mode_inside"], "Homebase");
+
+        // Evaluate inside then outside switches modes.
+        let (s, inside) = send(
+            &t.router,
+            "POST",
+            "/api/geofence/evaluate",
+            Some(&admin),
+            Some(json!({ "lat": 10.0005, "lon": 20.0 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{inside}");
+        assert_eq!(inside["inside"], true);
+        assert_eq!(inside["applied_mode"], "Homebase");
+        assert_eq!(inside["active_mode"], "Homebase");
+        let (s, outside) = send(
+            &t.router,
+            "POST",
+            "/api/geofence/evaluate",
+            Some(&admin),
+            Some(json!({ "lat": 11.0, "lon": 20.0 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{outside}");
+        assert_eq!(outside["inside"], false);
+        assert_eq!(outside["applied_mode"], "Away");
+        assert_eq!(outside["active_mode"], "Away");
+        // Deleting a mode clears geofence references.
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/modes/{home_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (s, fences) = send(&t.router, "GET", "/api/geofences", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(fences[0]["mode_inside"].is_null());
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/geofences/{fence_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Sites: CRUD, masking, failover order, ping and version check.
+        let (s, backup_site) = send(
+            &t.router,
+            "POST",
+            "/api/sites",
+            Some(&admin),
+            Some(json!({
+                "name": "Backup", "api_url": mock_url, "token": "",
+                "priority": 5, "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{backup_site}");
+        let (s, primary) = send(
+            &t.router,
+            "POST",
+            "/api/sites",
+            Some(&admin),
+            Some(json!({
+                "name": "Primary", "api_url": format!("{mock_url}/"), "token": "site-secret",
+                "priority": 20, "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{primary}");
+        assert_eq!(primary["token"], "********");
+        assert_eq!(primary["api_url"], mock_url);
+        let primary_id = primary["id"].as_i64().unwrap();
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/sites",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "api_url": "ftp://x", "priority": 0 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // Masked token round-trips without erasing the stored secret.
+        let (s, updated) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/sites/{primary_id}"),
+            Some(&admin),
+            Some(json!({
+                "name": "Primary", "api_url": mock_url, "token": "********",
+                "priority": 10, "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{updated}");
+        assert_eq!(updated["token"], "********");
+
+        let (s, failover) = send(&t.router, "GET", "/api/sites/failover", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let names: Vec<&str> = failover["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Backup", "Primary"]);
+
+        let (s, ping) = send(
+            &t.router,
+            "POST",
+            &format!("/api/sites/{primary_id}/ping"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{ping}");
+        assert_eq!(ping["ok"], true);
+        assert_eq!(ping["status"], "online");
+        assert_eq!(ping["version"], "0.0.1");
+        assert_eq!(
+            mock.status_auths.lock().unwrap().last().map(String::as_str),
+            Some("Bearer site-secret")
+        );
+        let (s, sites) = send(&t.router, "GET", "/api/sites", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let pj = sites
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == primary_id)
+            .unwrap();
+        assert_eq!(pj["status"], "online");
+        assert_eq!(pj["version"], "0.0.1");
+        assert!(pj["last_seen"].is_string());
+
+        let (s, versions) = send(
+            &t.router,
+            "POST",
+            "/api/sites/version-check",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{versions}");
+        assert_eq!(versions["local_version"], env!("CARGO_PKG_VERSION"));
+        let vsites = versions["sites"].as_array().unwrap();
+        assert_eq!(vsites.len(), 2);
+        assert!(vsites.iter().all(|v| v["ok"] == true));
+        // Remote mock reports 0.0.1 < local 0.1.0 -> update available.
+        assert!(vsites.iter().any(|v| v["update_available"] == true));
+
+        // Camera migration: remote create succeeds, then local copy is removed.
+        let cam = add_cam(&t.router, &admin, "mig-cam").await;
+        let rel = format!("recordings/{cam}/clip.mp4");
+        {
+            let conn = t.app.db.lock().unwrap();
+            db::insert_recording(&conn, &cam, &rel, 42, &db::now()).unwrap();
+        }
+        let (s, mv) = send(
+            &t.router,
+            "POST",
+            &format!("/api/cameras/{cam}/migrate"),
+            Some(&admin),
+            Some(json!({ "site_id": primary_id })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "migrate failed: {mv}");
+        {
+            let created = mock.created.lock().unwrap();
+            let (auth, payload) = created.last().unwrap();
+            assert_eq!(auth, "Bearer site-secret", "migrate must authenticate");
+            assert_eq!(payload["name"], "mig-cam");
+            assert_eq!(payload["rtsp_url"], "rtsp://host/mig-cam");
+            assert!(payload.get("group_id").is_none());
+        }
+        let (s, cams) = send(&t.router, "GET", "/api/cameras", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            cams.as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["id"] != cam.as_str())
+        );
+        {
+            let conn = t.app.db.lock().unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recordings WHERE camera_id = ?1",
+                    rusqlite::params![cam],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+        // Deleting sites.
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/sites/{primary_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn backup_targets_archive_rules_logs_and_ldap() {
+        let t = test_app();
+        let admin = login(&t.router, "admin", "adminpass123").await;
+        let (mock_url, mock) = start_mock().await;
+
+        // Backup target validation and secret masking.
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/backup-targets",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "kind": "smb", "config": {} })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/backup-targets",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "kind": "webdav", "config": {} })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, target) = send(
+            &t.router,
+            "POST",
+            "/api/backup-targets",
+            Some(&admin),
+            Some(json!({
+                "name": "Daily", "kind": "webdav",
+                "config": { "url": format!("{mock_url}/dav"), "username": "u", "password": "pw" },
+                "schedule": "60",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{target}");
+        assert_eq!(target["config"]["password"], "********");
+        let target_id = target["id"].as_i64().unwrap();
+
+        // A camera with a recording on disk.
+        let cam = add_cam(&t.router, &admin, "backup-cam").await;
+        let rel = format!("recordings/{cam}/clip1.mp4");
+        {
+            let conn = t.app.db.lock().unwrap();
+            db::insert_recording(&conn, &cam, &rel, 5, &db::now()).unwrap();
+        }
+        let abs = t.dir.join(&rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, b"video").unwrap();
+
+        // Manual run uploads the missing recording and config-backup.json.
+        let (s, report) = send(
+            &t.router,
+            "POST",
+            &format!("/api/backup-targets/{target_id}/run"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{report}");
+        assert_eq!(report["uploaded"], 1);
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["config_uploaded"], true);
+        {
+            let ups = mock.uploads.lock().unwrap();
+            let puts: Vec<(String, &Vec<u8>)> = ups
+                .iter()
+                .filter(|(m, _, _)| m == "PUT")
+                .map(|(_, p, b)| (p.clone(), b))
+                .collect();
+            assert!(puts.iter().any(|(p, _)| p == &format!("/dav/{rel}")));
+            let (_, snapshot) = puts
+                .iter()
+                .find(|(p, _)| p == "/dav/config-backup.json")
+                .expect("config snapshot not uploaded");
+            let text = String::from_utf8_lossy(snapshot);
+            assert!(text.contains("\"cameras\""));
+            assert!(!text.contains("event_token"));
+            assert!(!text.contains("password_hash"));
+            assert!(!text.contains("onvif_password"));
+            // Parent collections were best-effort MKCOL'd.
+            assert!(
+                ups.iter()
+                    .any(|(m, p, _)| m == "MKCOL" && p.starts_with("/dav/recordings"))
+            );
+        }
+        // Second run skips already-backed-up recordings.
+        let (s, report2) = send(
+            &t.router,
+            "POST",
+            &format!("/api/backup-targets/{target_id}/run"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{report2}");
+        assert_eq!(report2["uploaded"], 0);
+        assert_eq!(report2["skipped"], 1);
+
+        // Archive rule validation and manual run with delete_local.
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/archive-rules",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "target_id": 9999 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/archive-rules",
+            Some(&admin),
+            Some(json!({ "name": "Bad", "target_id": target_id, "from_time": "25:00" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, rule) = send(
+            &t.router,
+            "POST",
+            "/api/archive-rules",
+            Some(&admin),
+            Some(json!({
+                "name": "Archive all", "camera_id": cam, "target_id": target_id,
+                "delete_local": true, "kinds": "",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{rule}");
+        let rule_id = rule["id"].as_i64().unwrap();
+        // Target referenced by a rule cannot be deleted.
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/backup-targets/{target_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, run) = send(
+            &t.router,
+            "POST",
+            &format!("/api/archive-rules/{rule_id}/run"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{run}");
+        assert_eq!(run["matched"], 1);
+        assert_eq!(run["archived"], 1);
+        assert_eq!(run["deleted"], 1);
+        assert!(!abs.exists(), "delete_local must remove the local file");
+        {
+            let conn = t.app.db.lock().unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recordings WHERE camera_id = ?1",
+                    rusqlite::params![cam],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0);
+        }
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/archive-rules/{rule_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (s, _) = send(
+            &t.router,
+            "DELETE",
+            &format!("/api/backup-targets/{target_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Log settings, rotation and export.
+        let (s, logs_cfg) = send(&t.router, "GET", "/api/logs/settings", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(logs_cfg["retention_days"], 30);
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/logs/settings",
+            Some(&admin),
+            Some(json!({ "syslog_enabled": true, "syslog_host": "" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, saved) = send(
+            &t.router,
+            "PUT",
+            "/api/logs/settings",
+            Some(&admin),
+            Some(json!({ "retention_days": 7, "max_rows": 2, "rotate_enabled": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{saved}");
+        assert_eq!(saved["max_rows"], 2);
+        let (s, rotated) = send(&t.router, "POST", "/api/logs/rotate", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK, "{rotated}");
+        assert!(rotated["trimmed"].as_u64().unwrap() > 0);
+
+        let (s, headers, html) = send_raw(
+            &t.router,
+            "GET",
+            "/api/logs/export?format=html",
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            headers["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert!(
+            headers["content-disposition"]
+                .to_str()
+                .unwrap()
+                .contains("attachment")
+        );
+        assert!(String::from_utf8_lossy(&html).contains("<table>"));
+        let (s, headers, xlsx) = send_raw(
+            &t.router,
+            "GET",
+            "/api/logs/export?format=xlsx",
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            headers["content-type"]
+                .to_str()
+                .unwrap()
+                .contains("spreadsheet")
+        );
+        assert_eq!(&xlsx[..2], b"PK");
+        let (s, _, _) = send_raw(
+            &t.router,
+            "GET",
+            "/api/logs/export?format=csv",
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // Syslog forwarding test to a local UDP socket.
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/logs/settings",
+            Some(&admin),
+            Some(json!({
+                "retention_days": 7, "max_rows": 2,
+                "syslog_enabled": true, "syslog_host": "127.0.0.1",
+                "syslog_port": port, "syslog_protocol": "udp",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = send(
+            &t.router,
+            "POST",
+            "/api/logs/syslog/test",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+            .await
+            .expect("syslog datagram timed out")
+            .unwrap()
+            .0;
+        let msg = String::from_utf8_lossy(&buf[..n]);
+        assert!(msg.starts_with("<134>1 "), "{msg}");
+        assert!(msg.contains("syslog forwarding test"), "{msg}");
+
+        // LDAP settings masking/round-trip and disabled-test rejection.
+        let (s, ldap) = send(&t.router, "GET", "/api/settings/ldap", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(ldap["enabled"], false);
+        let (s, saved) = send(
+            &t.router,
+            "PUT",
+            "/api/settings/ldap",
+            Some(&admin),
+            Some(json!({
+                "enabled": false, "url": "ldap://directory.example:389",
+                "base_dn": "dc=example,dc=com", "bind_dn": "cn=service,dc=example,dc=com",
+                "bind_password": "ldap-secret", "user_filter": "(uid={username})",
+                "auto_provision": true, "default_role": "spectator",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{saved}");
+        let text = saved.to_string();
+        assert!(!text.contains("ldap-secret"));
+        assert_eq!(saved["ldap"]["bind_password"], "********");
+        // Masked password on update preserves the stored secret.
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/settings/ldap",
+            Some(&admin),
+            Some(json!({
+                "enabled": false, "url": "ldap://directory.example:389",
+                "base_dn": "dc=example,dc=com", "bind_dn": "cn=service,dc=example,dc=com",
+                "bind_password": "********", "user_filter": "(uid={username})",
+                "auto_provision": true, "default_role": "manager",
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        {
+            let conn = t.app.db.lock().unwrap();
+            let stored = crate::ldap::get_settings(&conn);
+            assert_eq!(stored.bind_password, "ldap-secret");
+            assert_eq!(stored.default_role, "manager");
+        }
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/settings/ldap/test",
+            Some(&admin),
+            Some(json!({ "username": "alice", "password": "pw" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            "/api/settings/ldap",
+            Some(&admin),
+            Some(json!({ "enabled": true, "user_filter": "uid=static" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // RBAC: spectators cannot touch system operations.
+        add_user(
+            &t.router,
+            &admin,
+            json!({ "username": "view2", "password": "viewpass12", "role": "spectator" }),
+        )
+        .await;
+        let viewer = login(&t.router, "view2", "viewpass12").await;
+        for path in [
+            "/api/sites",
+            "/api/backup-targets",
+            "/api/archive-rules",
+            "/api/logs/settings",
+            "/api/logs/export?format=html",
+            "/api/settings/ldap",
+        ] {
+            let (s, _) = send(&t.router, "GET", path, Some(&viewer), None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+        }
+        // Any authenticated user can read modes/geofences.
+        let (s, _) = send(&t.router, "GET", "/api/modes", Some(&viewer), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(&t.router, "GET", "/api/geofences", Some(&viewer), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
 }
-
-

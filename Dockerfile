@@ -10,7 +10,7 @@ RUN touch src/main.rs && cargo build --release
 # ---- runtime ----
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg rsync ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/rcam /usr/local/bin/rcam
 VOLUME /data

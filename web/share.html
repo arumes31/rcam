@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rcam shared recording</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0b1020; color: #e2e8f0; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 1rem; box-sizing: border-box; }
+    h1 { font-size: 1.1rem; margin: .5rem 0; }
+    video { width: min(96vw, 960px); max-height: 70vh; background: #000; border-radius: 10px; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 1rem; max-width: 960px; width: 100%; box-sizing: border-box; }
+    .row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-top: .7rem; }
+    input { padding: .5rem .7rem; border-radius: 8px; border: 1px solid #374151; background: #0b1220; color: #e2e8f0; }
+    button, a.btn { padding: .55rem 1rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-size: .95rem; text-decoration: none; cursor: pointer; }
+    a.btn.secondary { background: #374151; }
+    .muted { color: #94a3b8; font-size: .85rem; }
+    .error { color: #f87171; margin-top: .5rem; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="title">Shared recording</h1>
+    <div id="meta" class="muted">Loading…</div>
+    <div id="pw-row" class="row hidden">
+      <input id="password" type="password" placeholder="Password" autocomplete="off">
+      <button id="unlock">Unlock</button>
+    </div>
+    <div id="error" class="error hidden"></div>
+    <div class="row hidden" id="player-row">
+      <video id="video" controls playsinline preload="metadata"></video>
+    </div>
+    <div class="row hidden" id="actions">
+      <a id="download" class="btn secondary" href="#">Download</a>
+    </div>
+  </div>
+  <script>
+    const token = location.pathname.split('/').filter(Boolean)[1] || '';
+    const $ = (s) => document.querySelector(s);
+    let password = '';
+    function err(msg) {
+      const el = $('#error');
+      el.textContent = msg;
+      el.classList.toggle('hidden', !msg);
+    }
+    async function loadMeta() {
+      try {
+        const res = await fetch('/share/' + encodeURIComponent(token) + '/meta');
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || ('HTTP ' + res.status));
+        }
+        const m = await res.json();
+        $('#title').textContent = m.camera_name || 'Shared recording';
+        $('#meta').textContent = 'Started ' + (m.started_at || '?').replace('T', ' ').replace('Z', ' UTC') +
+          (m.remaining_views >= 0 ? ' · ' + m.remaining_views + ' view(s) left' : '');
+        if (m.has_password) {
+          $('#pw-row').classList.remove('hidden');
+        } else {
+          showPlayer();
+        }
+      } catch (e) {
+        err(e.message);
+      }
+    }
+    function showPlayer() {
+      err('');
+      const q = password ? ('?password=' + encodeURIComponent(password)) : '';
+      const url = '/share/' + encodeURIComponent(token) + '/media' + q;
+      $('#video').src = url;
+      $('#download').href = '/share/' + encodeURIComponent(token) + '/media' + (password ? ('?password=' + encodeURIComponent(password) + '&') : '?') + 'download=1';
+      $('#player-row').classList.remove('hidden');
+      $('#actions').classList.remove('hidden');
+      $('#pw-row').classList.add('hidden');
+    }
+    $('#unlock').onclick = () => {
+      password = $('#password').value;
+      if (!password) { err('Enter the share password'); return; }
+      // Verify password by requesting metadata through media headers is not
+      // possible; just attempt playback and surface failures via download.
+      showPlayer();
+    };
+    $('#password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#unlock').click(); });
+    if (!token) err('Missing share token');
+    else loadMeta();
+  </script>
+</body>
+</html>

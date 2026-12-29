@@ -1,16 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
-use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
+use anyhow::{Result, anyhow, bail};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::api::AppState;
-use crate::db::{self, EmailSettings, PushSettings};
+use crate::db::{self, EmailSettings, PushSettings, SmsSettings};
 use crate::media;
 
-pub const CHANNELS: [&str; 3] = ["email", "webhook", "push"];
+pub const CHANNELS: [&str; 4] = ["email", "webhook", "push", "sms"];
 pub const MAX_RECIPIENTS: usize = 10;
 
 // ---- validation ----
@@ -44,7 +44,9 @@ pub fn validate_recipients(list: &[String]) -> std::result::Result<Vec<String>, 
         }
     }
     if out.len() > MAX_RECIPIENTS {
-        return Err(format!("at most {MAX_RECIPIENTS} email recipients are allowed"));
+        return Err(format!(
+            "at most {MAX_RECIPIENTS} email recipients are allowed"
+        ));
     }
     Ok(out)
 }
@@ -94,6 +96,63 @@ pub fn validate_push_settings(cfg: &PushSettings) -> std::result::Result<PushSet
         }
         if !(c.url.starts_with("http://") || c.url.starts_with("https://")) {
             return Err("push url must start with http:// or https://".into());
+        }
+    }
+    Ok(c)
+}
+
+/// E.164-ish phone check: optional leading '+', 5..=20 digits, common
+/// separators (space, '-', '(', ')') allowed.
+pub fn looks_like_phone(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 32 {
+        return false;
+    }
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    let ok_chars = t
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'))
+        && t.chars().filter(|c| *c == '+').count() <= 1
+        && (!t.contains('+') || t.starts_with('+'));
+    ok_chars && (5..=20).contains(&digits)
+}
+
+pub fn validate_sms_settings(cfg: &SmsSettings) -> std::result::Result<SmsSettings, String> {
+    let mut c = cfg.clone();
+    c.gateway_url = c.gateway_url.trim().to_string();
+    c.api_key = c.api_key.trim().to_string();
+    c.sender = c.sender.trim().to_string();
+    let mut out: Vec<String> = Vec::new();
+    for raw in &c.recipients {
+        let n = raw.trim();
+        if n.is_empty() {
+            continue;
+        }
+        if !looks_like_phone(n) {
+            return Err(format!("invalid phone number: {raw}"));
+        }
+        if !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    }
+    c.recipients = out;
+    if c.recipients.len() > MAX_RECIPIENTS {
+        return Err(format!(
+            "at most {MAX_RECIPIENTS} SMS recipients are allowed"
+        ));
+    }
+    if c.sender.chars().count() > 32 {
+        return Err("sender is too long (max 32)".into());
+    }
+    if c.enabled {
+        if c.gateway_url.is_empty() {
+            return Err("gateway_url is required when SMS is enabled".into());
+        }
+        if !(c.gateway_url.starts_with("http://") || c.gateway_url.starts_with("https://")) {
+            return Err("gateway_url must start with http:// or https://".into());
+        }
+        if c.recipients.is_empty() {
+            return Err("at least one SMS recipient is required when SMS is enabled".into());
         }
     }
     Ok(c)
@@ -185,7 +244,11 @@ pub async fn send_email(
     Ok(())
 }
 
-pub async fn send_webhook(client: &reqwest::Client, url: &str, payload: &serde_json::Value) -> Result<()> {
+pub async fn send_webhook(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &serde_json::Value,
+) -> Result<()> {
     let res = client
         .post(url)
         .json(payload)
@@ -226,6 +289,42 @@ pub async fn send_push(
     Ok(())
 }
 
+/// POST a generic SMS gateway request. Gateways that accept a different JSON
+/// shape can be fronted by a small adapter; this covers common HTTP SMS APIs.
+pub async fn send_sms(client: &reqwest::Client, cfg: &SmsSettings, message: &str) -> Result<()> {
+    let payload = serde_json::json!({
+        "to": cfg.recipients,
+        "message": message,
+        "from": cfg.sender,
+        "api_key": cfg.api_key,
+    });
+    let mut req = client.post(&cfg.gateway_url).json(&payload);
+    if !cfg.api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| anyhow!("SMS gateway request failed: {e}"))?;
+    if !res.status().is_success() {
+        bail!(
+            "SMS gateway {} returned HTTP {}",
+            cfg.gateway_url,
+            res.status()
+        );
+    }
+    Ok(())
+}
+
+pub async fn send_test_sms(client: &reqwest::Client, cfg: &SmsSettings) -> Result<()> {
+    let cfg = validate_sms_settings(&SmsSettings {
+        enabled: true,
+        ..cfg.clone()
+    })
+    .map_err(|e| anyhow!(e))?;
+    send_sms(client, &cfg, "rcam test SMS notification.").await
+}
+
 pub async fn send_test_email(cfg: &EmailSettings) -> Result<()> {
     let subject_prefix = cfg.subject_prefix.trim();
     let subject = if subject_prefix.is_empty() {
@@ -248,7 +347,13 @@ pub async fn send_test_push(client: &reqwest::Client, cfg: &PushSettings) -> Res
         ..cfg.clone()
     })
     .map_err(|e| anyhow!(e))?;
-    send_push(client, &cfg, "rcam test push", "This is a test notification from rcam.").await
+    send_push(
+        client,
+        &cfg,
+        "rcam test push",
+        "This is a test notification from rcam.",
+    )
+    .await
 }
 
 // ---- dispatch ----
@@ -319,12 +424,17 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
         let conn = app.db.lock().unwrap();
         db::get_email_settings(&conn).unwrap_or_default()
     };
-    let email_wanted = has_channel(channels, "email") && email.enabled && !email.recipients.is_empty();
+    let email_wanted =
+        has_channel(channels, "email") && email.enabled && !email.recipients.is_empty();
 
     // Capture one snapshot only when an email with attachment needs it.
     let mut snapshot_rel: Option<String> = None;
     let mut snapshot_bytes: Option<Vec<u8>> = None;
-    if email_wanted && email.attach_snapshot && !payload.camera_id.is_empty() && payload.camera_id != "external" {
+    if email_wanted
+        && email.attach_snapshot
+        && !payload.camera_id.is_empty()
+        && payload.camera_id != "external"
+    {
         let url = {
             let conn = app.db.lock().unwrap();
             db::get_camera(&conn, &payload.camera_id)
@@ -333,14 +443,25 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
                 .map(|c| c.rtsp_url)
         };
         if let Some(url) = url {
-            match media::save_snapshot(&app.cfg.ffmpeg_path, &url, &app.cfg.data_dir, &payload.camera_id).await {
+            match media::save_snapshot(
+                &app.cfg.ffmpeg_path,
+                &url,
+                &app.cfg.data_dir,
+                &payload.camera_id,
+            )
+            .await
+            {
                 Ok((rel, bytes)) => {
                     snapshot_rel = Some(rel);
                     snapshot_bytes = Some(bytes);
                 }
                 Err(e) => {
                     tracing::warn!(camera = %payload.camera_id, "snapshot capture for notification failed: {e}");
-                    log_system(app, "notification_snapshot_failed", &format!("camera {}: {e}", payload.camera_id));
+                    log_system(
+                        app,
+                        "notification_snapshot_failed",
+                        &format!("camera {}: {e}", payload.camera_id),
+                    );
                 }
             }
         }
@@ -405,6 +526,21 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
             log_system(app, "notification_push_failed", &e.to_string());
         }
     }
+
+    if has_channel(channels, "sms") {
+        let sms = {
+            let conn = app.db.lock().unwrap();
+            db::get_sms_settings(&conn).unwrap_or_default()
+        };
+        if sms.enabled
+            && !sms.gateway_url.is_empty()
+            && !sms.recipients.is_empty()
+            && let Err(e) = send_sms(&app.http, &sms, &format!("{subject}\n{body}")).await
+        {
+            tracing::warn!("SMS notification failed: {e}");
+            log_system(app, "notification_sms_failed", &e.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -419,11 +555,18 @@ mod tests {
             smtp_port: 587,
             security: "starttls".into(),
             from_address: "rcam@example.com".into(),
-            recipients: vec!["a@example.com".into(), "A@example.com".into(), " b@example.com ".into()],
+            recipients: vec![
+                "a@example.com".into(),
+                "A@example.com".into(),
+                " b@example.com ".into(),
+            ],
             ..Default::default()
         };
         let ok = validate_email_settings(&base).unwrap();
-        assert_eq!(ok.recipients, vec!["a@example.com".to_string(), "b@example.com".to_string()]);
+        assert_eq!(
+            ok.recipients,
+            vec!["a@example.com".to_string(), "b@example.com".to_string()]
+        );
         let mut bad = base.clone();
         bad.recipients = vec!["not-an-email".into()];
         assert!(validate_email_settings(&bad).is_err());
@@ -459,6 +602,35 @@ mod tests {
         cfg.enabled = false;
         cfg.url = "".into();
         assert!(validate_push_settings(&cfg).is_ok());
+    }
+
+    #[test]
+    fn sms_validation_and_phone_check() {
+        assert!(looks_like_phone("+1 555-010-9999"));
+        assert!(looks_like_phone("5550109999"));
+        assert!(!looks_like_phone("abc"));
+        assert!(!looks_like_phone("123"));
+        assert!(!looks_like_phone("+1+2 5550109999"));
+        let base = SmsSettings {
+            enabled: true,
+            gateway_url: "https://sms.example.com/send".into(),
+            api_key: "k".into(),
+            sender: "rcam".into(),
+            recipients: vec!["+15550109999".into(), " +15550109999 ".into()],
+        };
+        let ok = validate_sms_settings(&base).unwrap();
+        assert_eq!(ok.recipients.len(), 1);
+        let mut bad = base.clone();
+        bad.recipients = vec!["nope".into()];
+        assert!(validate_sms_settings(&bad).is_err());
+        let mut no_url = base.clone();
+        no_url.gateway_url.clear();
+        assert!(validate_sms_settings(&no_url).is_err());
+        let mut off = base;
+        off.enabled = false;
+        off.gateway_url.clear();
+        off.recipients.clear();
+        assert!(validate_sms_settings(&off).is_ok());
     }
 
     #[test]

@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
+use axum::Json;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use rusqlite::Connection;
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::api::AppState;
+use crate::api::{AppState, log_op};
 use crate::db;
 
 pub const PRIV_LIVE: u8 = 1;
@@ -134,28 +135,31 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 struct Session {
     user_id: i64,
     issued: Instant,
+    last_seen: Instant,
 }
 
 pub struct TokenStore {
     tokens: Mutex<HashMap<String, Session>>,
-    ttl: std::time::Duration,
+    ttl: Duration,
 }
 
 impl TokenStore {
     pub fn new(ttl_seconds: i64) -> Self {
         TokenStore {
             tokens: Mutex::new(HashMap::new()),
-            ttl: std::time::Duration::from_secs(ttl_seconds.max(60) as u64),
+            ttl: Duration::from_secs(ttl_seconds.max(60) as u64),
         }
     }
 
     pub fn issue(&self, user_id: i64) -> String {
         let token = uuid::Uuid::new_v4().to_string();
+        let now = Instant::now();
         self.tokens.lock().unwrap().insert(
             token.clone(),
             Session {
                 user_id,
-                issued: Instant::now(),
+                issued: now,
+                last_seen: now,
             },
         );
         token
@@ -166,14 +170,29 @@ impl TokenStore {
     }
 
     /// User id for a live token; expired tokens are swept opportunistically.
+    #[cfg(test)]
     pub fn user_for(&self, token: &str) -> Option<i64> {
         let mut tokens = self.tokens.lock().unwrap();
         tokens.retain(|_, s| s.issued.elapsed() < self.ttl);
         tokens.get(token).map(|s| s.user_id)
     }
 
+    /// User id plus idle time since the previous request; refreshes
+    /// `last_seen` for inactivity auto sign-out.
+    pub fn user_for_idle(&self, token: &str) -> Option<(i64, Duration)> {
+        let mut tokens = self.tokens.lock().unwrap();
+        tokens.retain(|_, s| s.issued.elapsed() < self.ttl);
+        let s = tokens.get_mut(token)?;
+        let idle = s.last_seen.elapsed();
+        s.last_seen = Instant::now();
+        Some((s.user_id, idle))
+    }
+
     pub fn revoke_user(&self, user_id: i64) {
-        self.tokens.lock().unwrap().retain(|_, s| s.user_id != user_id);
+        self.tokens
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.user_id != user_id);
     }
 
     pub fn revoke_user_except(&self, user_id: i64, keep_token: &str) {
@@ -184,9 +203,241 @@ impl TokenStore {
     }
 }
 
-/// Middleware: every `/api/*` route except `/api/login` requires a valid
-/// bearer token and an enabled user. Static assets, `/hooks/*` (token-authenticated
-/// rule webhooks) and `/recordings/*` are exempt.
+// ---- dual authorization (supervisor elevation) ----
+
+pub const DUAL_AUTH_ACTIONS: [&str; 4] = [
+    "camera_delete",
+    "recording_delete",
+    "user_manage",
+    "config_change",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DualAuthConfig {
+    pub enabled: bool,
+    /// Actions that require a second approver when `enabled` is true.
+    pub actions: Vec<String>,
+    pub ttl_minutes: i64,
+}
+
+impl Default for DualAuthConfig {
+    fn default() -> Self {
+        DualAuthConfig {
+            enabled: false,
+            actions: DUAL_AUTH_ACTIONS.iter().map(|s| s.to_string()).collect(),
+            ttl_minutes: 15,
+        }
+    }
+}
+
+pub fn validate_dual_auth(cfg: &DualAuthConfig) -> std::result::Result<DualAuthConfig, String> {
+    let mut actions: Vec<String> = Vec::new();
+    for raw in &cfg.actions {
+        let a = raw.trim().to_ascii_lowercase();
+        if a.is_empty() {
+            continue;
+        }
+        if !DUAL_AUTH_ACTIONS.contains(&a.as_str()) {
+            return Err(format!(
+                "unknown dual-auth action: {a} (allowed: {})",
+                DUAL_AUTH_ACTIONS.join(", ")
+            ));
+        }
+        if !actions.contains(&a) {
+            actions.push(a);
+        }
+    }
+    if !(1..=120).contains(&cfg.ttl_minutes) {
+        return Err("ttl_minutes must be 1..=120".into());
+    }
+    if cfg.enabled && actions.is_empty() {
+        return Err("actions must list at least one action when enabled".into());
+    }
+    Ok(DualAuthConfig {
+        enabled: cfg.enabled,
+        actions,
+        ttl_minutes: cfg.ttl_minutes,
+    })
+}
+
+pub fn get_dual_auth(conn: &Connection) -> DualAuthConfig {
+    db::get_json_setting::<DualAuthConfig>(conn, "dual_auth").unwrap_or_default()
+}
+
+pub fn set_dual_auth(conn: &Connection, cfg: &DualAuthConfig) -> anyhow::Result<()> {
+    db::set_json_setting(conn, "dual_auth", cfg)
+}
+
+/// Map a mutating API request to the dual-auth action it belongs to.
+/// Returns `None` when the request is not a protected action.
+pub fn dual_action(method: &str, path: &str) -> Option<&'static str> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // segs[0] == "api"
+    let is = |m: &str| method.eq_ignore_ascii_case(m);
+    let write = is("POST") || is("PUT") || is("PATCH") || is("DELETE");
+    if !write || segs.first() != Some(&"api") {
+        return None;
+    }
+    match (segs.get(1).copied(), segs.len()) {
+        (Some("cameras"), 3) if is("DELETE") => Some("camera_delete"),
+        (Some("recordings"), 3) if is("DELETE") => Some("recording_delete"),
+        (Some("recordings"), 4) if segs[3] == "protect" && (is("PUT") || is("DELETE")) => {
+            Some("config_change")
+        }
+        (Some("users"), _) => Some("user_manage"),
+        (Some("notifications"), _) if write => Some("config_change"),
+        (Some("settings"), _) => Some("config_change"),
+        (Some("cameras"), 4) if segs[3] == "migrate" && is("POST") => Some("config_change"),
+        (Some("backup-targets"), _) | (Some("archive-rules"), _) => Some("config_change"),
+        (Some("sites"), _) => {
+            if segs
+                .last()
+                .is_some_and(|s| matches!(*s, "ping" | "version-check" | "failover"))
+            {
+                None
+            } else {
+                Some("config_change")
+            }
+        }
+        (Some("modes"), _) | (Some("geofences"), _) => Some("config_change"),
+        _ => None,
+    }
+}
+
+fn json_error(status: StatusCode, msg: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// Enforce dual authorization for `action`. Returns `Some(response)` to stop
+/// the request (202 pending with a request token, or 403 invalid elevation).
+fn enforce_dual_auth(
+    app: &AppState,
+    user: &AuthUser,
+    action: &str,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let cfg = {
+        let conn = app.db.lock().unwrap();
+        get_dual_auth(&conn)
+    };
+    if !cfg.enabled || !cfg.actions.iter().any(|a| a == action) {
+        return None;
+    }
+    let supplied = headers
+        .get("x-dual-auth")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let conn = app.db.lock().unwrap();
+    if !supplied.is_empty() {
+        let row: Option<(i64, String, i64, String, String)> = conn
+            .query_row(
+                "SELECT id, status, requester_id, action, expires_at FROM dual_auth_requests WHERE token = ?1",
+                params![supplied],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((id, status, requester_id, req_action, expires_at)) = row else {
+            return Some(json_error(
+                StatusCode::FORBIDDEN,
+                "unknown dual authorization token",
+            ));
+        };
+        if requester_id != user.id || req_action != action {
+            return Some(json_error(
+                StatusCode::FORBIDDEN,
+                "dual authorization token was issued for a different request",
+            ));
+        }
+        match status.as_str() {
+            "approved" => {
+                let fresh = chrono::DateTime::parse_from_rfc3339(&expires_at)
+                    .map(|t| t.with_timezone(&Utc) > Utc::now())
+                    .unwrap_or(false);
+                if !fresh {
+                    let _ = conn.execute(
+                        "UPDATE dual_auth_requests SET status = 'expired' WHERE id = ?1",
+                        params![id],
+                    );
+                    return Some(json_error(
+                        StatusCode::FORBIDDEN,
+                        "dual authorization approval has expired",
+                    ));
+                }
+                let _ = conn.execute(
+                    "UPDATE dual_auth_requests SET status = 'used' WHERE id = ?1",
+                    params![id],
+                );
+                log_op(
+                    &conn,
+                    &user.username,
+                    "dual_auth_used",
+                    Some(&format!("{action} ({id})")),
+                );
+                return None;
+            }
+            "pending" => {
+                return Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "dual authorization request is still awaiting approval",
+                ));
+            }
+            "used" => {
+                return Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "dual authorization token was already used",
+                ));
+            }
+            _ => {
+                return Some(json_error(
+                    StatusCode::FORBIDDEN,
+                    "dual authorization request was not approved",
+                ));
+            }
+        }
+    }
+    // No elevation token: open a pending request for an approver.
+    let token = uuid::Uuid::new_v4().to_string();
+    let expires_at = (Utc::now() + chrono::Duration::minutes(cfg.ttl_minutes))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let created_at = db::now();
+    let id = conn
+        .execute(
+            "INSERT INTO dual_auth_requests (token, requester_id, requester_name, action, status, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+            params![token, user.id, user.username, action, created_at, expires_at],
+        )
+        .ok()
+        .map(|_| conn.last_insert_rowid())?;
+    log_op(
+        &conn,
+        &user.username,
+        "dual_auth_request",
+        Some(&format!("{action} ({id})")),
+    );
+    Some(
+        (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "dual_auth_required": true,
+                "request_id": id,
+                "token": token,
+                "action": action,
+                "expires_at": expires_at,
+                "message": "awaiting supervisor approval; retry with X-Dual-Auth header",
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// Middleware: every `/api/*` route except `/api/login` and `/api/time`
+/// requires a valid bearer token and an enabled user. Static assets,
+/// `/hooks/*` (token-authenticated rule webhooks), `/share/*` and
+/// `/recordings/*` are exempt.
 ///
 /// shortcut: /recordings/* (segment playback/download) is unauthenticated;
 /// put it behind a reverse proxy with auth, or tokenize URLs, before exposing
@@ -197,7 +448,7 @@ pub async fn require_auth(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if !path.starts_with("/api/") || path == "/api/login" {
+    if !path.starts_with("/api/") || path == "/api/login" || path == "/api/time" {
         return next.run(req).await;
     }
     let token = req
@@ -206,7 +457,7 @@ pub async fn require_auth(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let Some(user_id) = app.tokens.user_for(token) else {
+    let Some((user_id, idle)) = app.tokens.user_for_idle(token) else {
         return unauthorized();
     };
     let user = {
@@ -217,23 +468,49 @@ pub async fn require_auth(
         app.tokens.revoke_user(user_id);
         return unauthorized();
     };
+    if user.inactivity_minutes > 0
+        && idle >= Duration::from_secs((user.inactivity_minutes as u64).saturating_mul(60))
+    {
+        app.tokens.revoke(token);
+        let conn = app.db.lock().unwrap();
+        log_op(
+            &conn,
+            &user.username,
+            "auto_logout_inactive",
+            Some(&format!("idle {}s", idle.as_secs())),
+        );
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "signed out automatically after inactivity",
+        );
+    }
+    if !user.activation_schedule.trim().is_empty()
+        && !crate::schedule::allowed_at(&user.activation_schedule, &chrono::Local::now())
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "account is outside its activation schedule",
+        );
+    }
     let Some(role) = Role::parse(&user.role) else {
         return unauthorized();
     };
-    req.extensions_mut().insert(AuthUser {
+    let auth_user = AuthUser {
         id: user.id,
         username: user.username,
         role,
-    });
+    };
+    if let Some(action) = dual_action(req.method().as_str(), path)
+        && let Some(resp) = enforce_dual_auth(&app, &auth_user, action, req.headers())
+    {
+        return resp;
+    }
+    req.extensions_mut().insert(auth_user);
     next.run(req).await
 }
 
 fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({ "error": "unauthorized" })),
-    )
-        .into_response()
+    json_error(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 #[cfg(test)]
@@ -292,7 +569,7 @@ mod tests {
 
     #[test]
     fn privilege_resolution() {
-        use crate::db::{insert_camera, set_permissions, Permission};
+        use crate::db::{Permission, insert_camera, set_permissions};
         let conn = db::open(std::path::Path::new(":memory:")).unwrap();
         insert_camera(&conn, "cam1", "Front", "rtsp://x", true).unwrap();
         let uid = db::insert_user(&conn, "mgr", "h", "manager", true).unwrap();

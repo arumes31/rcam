@@ -1331,6 +1331,7 @@ async fn status(
         "recording_count": count_recordings(&conn)?,
         "event_count": count_events(&conn)?,
         "disk_usage_bytes": disk,
+        "max_storage_bytes": app.cfg.max_storage_gb.saturating_mul(1024 * 1024 * 1024),
         "latest_recording": recordings.first(),
         "latest_event": events.first(),
     })))
@@ -4427,5 +4428,96 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (s, _) = send(&t.router, "GET", "/api/geofences", Some(&viewer), None).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn optics_diagnostics_and_calibration_rbac() {
+        let t = test_app();
+        let admin = login(&t.router, "admin", "adminpass123").await;
+        let (s, cam) = send(
+            &t.router,
+            "POST",
+            "/api/cameras",
+            Some(&admin),
+            Some(json!({ "name": "Optics Cam", "rtsp_url": "rtsp://127.0.0.1:1/test" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let cam_id = cam["id"].as_str().unwrap().to_string();
+
+        let (s, diag) = send(
+            &t.router,
+            "GET",
+            "/api/optics/diagnostics",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(diag["probes"].as_array().is_some());
+
+        let (s, saved) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/cameras/{cam_id}/optics/calibration"),
+            Some(&admin),
+            Some(json!({
+                "exposure": 15,
+                "brightness": 110,
+                "contrast": 105,
+                "saturation": 95,
+                "ir_mode": "on",
+                "wdr": true,
+                "hdr": false
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(saved["exposure"], 15);
+        assert_eq!(saved["ir_mode"], "on");
+
+        // Invalid calibration bounds -> 400
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/cameras/{cam_id}/optics/calibration"),
+            Some(&admin),
+            Some(json!({ "exposure": 250 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // Status includes max_storage_bytes
+        let (s, st) = send(&t.router, "GET", "/api/status", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(st.get("max_storage_bytes").is_some());
+
+        // Spectator cannot save calibration and only sees permitted cameras
+        add_user(
+            &t.router,
+            &admin,
+            json!({ "username": "optview", "password": "viewpass12", "role": "spectator" }),
+        )
+        .await;
+        let viewer = login(&t.router, "optview", "viewpass12").await;
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/cameras/{cam_id}/optics/calibration"),
+            Some(&viewer),
+            Some(json!({ "exposure": 0 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, vdiag) = send(
+            &t.router,
+            "GET",
+            "/api/optics/diagnostics",
+            Some(&viewer),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(vdiag["calibrations"].get(&cam_id).is_none());
     }
 }

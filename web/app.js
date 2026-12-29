@@ -42,6 +42,20 @@ let liveLayoutState = null;
 let liveAllCameras = [];
 let tlZoom = 1;
 let tlCenterSec = null;
+let selectedCamId = null;
+let liveDensity = localStorage.getItem('rcam_density') || 'auto';
+let statusCache = null;
+let statusTimer = null;
+let clockTimer = null;
+let heroOverrideId = null;
+const tileZoomMap = new Map();
+const tileStreamMap = new Map();
+const opticsProbes = new Map();
+const opticsCals = new Map();
+const opticsUndoMap = new Map();
+const opticsJitterHistory = new Map();
+let optPlayer = null;
+const DEFAULT_OPTICS_CAL = { exposure: 0, brightness: 100, contrast: 100, saturation: 100, ir_mode: 'auto', wdr: false, hdr: false };
 
 const EVENT_LABELS = {
   motion: 'Motion',
@@ -124,11 +138,14 @@ function showLogin() {
   localStorage.removeItem('rcam_token');
   currentUser = null;
   stopAllLive();
+  stopOpticsPlayer();
   closePlayer();
   hideToast();
   $('#login-view').classList.remove('hidden');
   $('#app-view').classList.add('hidden');
   if (alertTimer) { clearInterval(alertTimer); alertTimer = null; }
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
 }
 
 let toastEl = null;
@@ -359,6 +376,7 @@ $('#logout').addEventListener('click', () => {
 const LOADERS = {
   live: () => { loadLive(); loadAlerts(); loadIo(); loadGroups(); loadLiveLayouts(); loadLiveModes(); },
   recordings: loadRecordings,
+  optics: loadOptics,
   cameras: loadCameras,
   events: loadEvents,
   rules: () => { loadRules(); loadModes(); loadGeofences(); },
@@ -379,10 +397,13 @@ function applyTabVisibility() {
 function switchTab(name) {
   activeTab = name;
   if (name !== 'live') stopAllLive();
+  if (name !== 'optics') stopOpticsPlayer();
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== 'tab-' + name));
   const loader = LOADERS[name];
   if (loader) Promise.resolve(loader()).catch(() => {});
+  renderCameraTree();
+  renderStudyBanner();
 }
 
 document.querySelectorAll('.tab').forEach((btn) => {
@@ -395,10 +416,20 @@ async function enterApp(user) {
   $('#app-view').classList.remove('hidden');
   $('#whoami').textContent = `${user.username} (${user.role})`;
   applyTabVisibility();
+  applyDensityButtons();
   await refreshCameraCache();
+  if (!selectedCamId && camerasCache.length) selectedCamId = camerasCache[0].id;
+  await Promise.allSettled([loadGroups(), loadStatusVitals(), loadOpticsData()]);
+  renderCameraTree();
+  renderStudyBanner();
   switchTab('live');
   if (alertTimer) clearInterval(alertTimer);
   alertTimer = setInterval(() => { if (currentUser) loadAlerts().catch(() => {}); }, 5000);
+  if (statusTimer) clearInterval(statusTimer);
+  statusTimer = setInterval(() => { if (currentUser) loadStatusVitals().catch(() => {}); }, 10000);
+  if (clockTimer) clearInterval(clockTimer);
+  updateClock();
+  clockTimer = setInterval(updateClock, 1000);
 }
 
 // ---- live view (MSE) ----
@@ -494,7 +525,7 @@ async function pump(reader, video, ms, getBuffer, isClosed) {
 
 function markTileError(camId, message) {
   const el = document.querySelector(`.tile[data-cam="${camId}"] .dot`);
-  if (el) { el.textContent = '⚠ ' + message; el.classList.remove('on'); }
+  if (el) { el.textContent = '⚠ ' + message; el.classList.remove('on'); el.classList.add('err'); }
 }
 
 function currentLiveLayout() {
@@ -503,27 +534,178 @@ function currentLiveLayout() {
   return layoutsCache.find((l) => String(l.id) === String(id)) || null;
 }
 
+function applyDensityButtons() {
+  document.querySelectorAll('#px-density .px-cc-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.density === liveDensity);
+  });
+  const grid = $('#live-grid');
+  if (grid && !currentLiveLayout()) {
+    grid.dataset.density = liveDensity;
+  } else if (grid) {
+    grid.dataset.density = 'auto';
+  }
+}
+
+function applyTileTransform(tile, camId) {
+  const video = tile.querySelector('video');
+  if (!video) return;
+  const cal = opticsCals.get(camId) || DEFAULT_OPTICS_CAL;
+  video.style.filter = opticsFilterCss(cal);
+  const z = tileZoomMap.get(camId) || 1;
+  video.style.transform = z > 1 ? `scale(${z.toFixed(1)})` : '';
+  const zVal = tile.querySelector('.hud-zoom-val');
+  if (zVal) zVal.textContent = `${z.toFixed(1)}×`;
+}
+
 function renderLiveTiles(cams, seq) {
   if (seq !== liveRenderSeq) return;
   stopLivePlayers();
   const grid = $('#live-grid');
   grid.innerHTML = '';
+  const layout = currentLiveLayout();
+  grid.dataset.density = layout ? 'auto' : liveDensity;
   if (!cams.length) {
     grid.innerHTML = '<p class="hint">No cameras match this layout right now.</p>';
     return;
   }
-  const layout = currentLiveLayout();
-  const useSub = cams.length > 4 || (layout && (layout.cols || 1) >= 3) ? 'sub' : '';
-  for (const cam of cams.slice(0, 100)) {
+  let list = cams.slice(0, 100);
+  if (!layout && liveDensity !== 'auto') {
+    const cap = Number(liveDensity) || 12;
+    list = list.slice(0, cap);
+  }
+  if (!layout && liveDensity === '5' && heroOverrideId) {
+    const idx = list.findIndex((c) => c.id === heroOverrideId);
+    if (idx > 0) {
+      const [hero] = list.splice(idx, 1);
+      list.unshift(hero);
+    }
+  }
+  if (!selectedCamId && list.length) {
+    selectedCamId = list[0].id;
+    renderCameraTree();
+    renderStudyBanner();
+  }
+  const defaultSub = list.length > 4 || (layout && (layout.cols || 1) >= 3) ? 'sub' : '';
+  const canManage = can('manage_cameras');
+  for (const cam of list) {
+    const chosenStream = tileStreamMap.has(cam.id) ? tileStreamMap.get(cam.id) : defaultSub;
+    const streamLabel = chosenStream === 'sub' ? 'SUB' : 'MAIN';
     const tile = document.createElement('div');
-    tile.className = 'tile';
+    tile.className = 'tile' + (cam.id === selectedCamId ? ' is-selected' : '');
     tile.dataset.cam = cam.id;
     tile.innerHTML =
-      `<div class="tile-video"><video muted playsinline autoplay></video><span class="watermark">rcam</span></div>` +
-      `<div class="label"><span></span><span class="dot ${cam.recording ? 'on' : ''}">${cam.recording ? '● recording' : '○ off'}</span></div>`;
-    tile.querySelector('.label span').textContent = cam.name;
+      `<div class="tile-head">` +
+        `<span class="tile-name"></span>` +
+        `<span class="tile-meta">` +
+          `<span class="tile-stream">${streamLabel}</span>` +
+          `<span class="dot ${cam.recording ? 'on' : ''}">${cam.recording ? '● REC' : '○ OFF'}</span>` +
+        `</span>` +
+      `</div>` +
+      `<div class="tile-video">` +
+        `<video muted playsinline autoplay></video>` +
+        `<span class="watermark">rcam</span>` +
+        `<div class="tile-hud">` +
+          `<div class="tile-hud-group">` +
+            `<button type="button" class="hud-btn hud-mute" title="Unmute audio" aria-label="Toggle audio mute">` +
+              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M23 9l-6 6M17 9l6 6"/></svg>` +
+            `</button>` +
+            `<button type="button" class="hud-btn hud-stream" title="Switch main/sub stream" aria-label="Switch main or sub stream">` +
+              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8 12h8"/></svg>` +
+            `</button>` +
+            `<button type="button" class="hud-btn hud-snap" title="Download snapshot" aria-label="Download snapshot">` +
+              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3"/></svg>` +
+            `</button>` +
+            (canManage ? `<button type="button" class="hud-btn hud-rec ${cam.recording ? 'on' : ''}" title="${cam.recording ? 'Stop recording' : 'Start recording'}" aria-label="Toggle recording">` +
+              `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg>` +
+            `</button>` : '') +
+          `</div>` +
+          `<div class="tile-hud-group">` +
+            `<button type="button" class="hud-btn hud-zout" title="Zoom out" aria-label="Zoom out">` +
+              `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 12h14"/></svg>` +
+            `</button>` +
+            `<span class="hud-zoom-val">1.0×</span>` +
+            `<button type="button" class="hud-btn hud-zin" title="Zoom in" aria-label="Zoom in">` +
+              `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>` +
+            `</button>` +
+            `<button type="button" class="hud-btn hud-opt" title="Open Optical Diag" aria-label="Open Optical Diagnostics">` +
+              `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></svg>` +
+            `</button>` +
+            `<button type="button" class="hud-btn hud-fs" title="Fullscreen" aria-label="Fullscreen camera well">` +
+              `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M20 15v5h-5M4 15v5h5"/></svg>` +
+            `</button>` +
+          `</div>` +
+        `</div>` +
+      `</div>`;
+    tile.querySelector('.tile-name').textContent = cam.name;
+    const video = tile.querySelector('video');
+    applyTileTransform(tile, cam.id);
+
+    tile.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      selectCamera(cam.id);
+    });
+    tile.addEventListener('dblclick', (ev) => {
+      if (ev.target.closest('button')) return;
+      if (!currentLiveLayout() && liveDensity === '5' && heroOverrideId !== cam.id) {
+        heroOverrideId = cam.id;
+        renderLiveTiles(cams, seq);
+      }
+    });
+    tile.querySelector('.hud-mute').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      video.muted = !video.muted;
+      const b = ev.currentTarget;
+      b.classList.toggle('on', !video.muted);
+      b.title = video.muted ? 'Unmute audio' : 'Mute audio';
+    });
+    tile.querySelector('.hud-stream').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const next = chosenStream === 'sub' ? '' : 'sub';
+      tileStreamMap.set(cam.id, next);
+      renderLiveTiles(cams, seq);
+    });
+    tile.querySelector('.hud-snap').addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      try {
+        const res = await api(`/api/cameras/${cam.id}/snapshot`);
+        downloadBlob(await res.blob(), `${cam.name.replace(/[^\w.-]+/g, '_')}-${Date.now()}.jpg`);
+        setStatus('#live-status', `Snapshot saved: ${cam.name}`, 'ok');
+      } catch (e) { setStatus('#live-status', e.message, 'err'); }
+    });
+    const recBtn = tile.querySelector('.hud-rec');
+    if (recBtn) recBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      try {
+        await api(`/api/cameras/${cam.id}/recording`, { method: 'POST', body: JSON.stringify({ recording: !cam.recording }) });
+        await refreshCameraCache();
+        loadStatusVitals().catch(() => {});
+        loadLive();
+      } catch (e) { setStatus('#live-status', e.message, 'err'); }
+    });
+    tile.querySelector('.hud-zout').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      tileZoomMap.set(cam.id, Math.max(1, (tileZoomMap.get(cam.id) || 1) - 0.5));
+      applyTileTransform(tile, cam.id);
+    });
+    tile.querySelector('.hud-zin').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      tileZoomMap.set(cam.id, Math.min(4, (tileZoomMap.get(cam.id) || 1) + 0.5));
+      applyTileTransform(tile, cam.id);
+    });
+    tile.querySelector('.hud-opt').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      selectedCamId = cam.id;
+      switchTab('optics');
+    });
+    tile.querySelector('.hud-fs').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const wrap = tile.querySelector('.tile-video');
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else if (wrap.requestFullscreen) wrap.requestFullscreen().catch(() => {});
+    });
+
     grid.appendChild(tile);
-    connectLive(tile.querySelector('video'), cam.id, useSub).catch((e) => markTileError(cam.id, e.message));
+    connectLive(video, cam.id, chosenStream).catch((e) => markTileError(cam.id, e.message));
   }
 }
 
@@ -2541,6 +2723,8 @@ async function loadLiveModes() {
       badge.classList.add('hidden');
     }
   }
+  const footMode = $('#foot-mode');
+  if (footMode) footMode.textContent = 'Mode: ' + (liveActiveMode || 'Default');
 }
 
 $('#live-mode').addEventListener('change', async () => {
@@ -4235,6 +4419,507 @@ $('#mm-add').addEventListener('click', async () => {
     await refreshMapMarkers();
     setStatus('#mm-status', 'Marker added', 'ok');
   } catch (e) { setStatus('#mm-status', e.message, 'err'); }
+});
+
+// ---- C06 Radiology PACS Precision: vitals, camera tree, study banner, Optical Diag ----
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function extractHost(url) {
+  try {
+    const u = new URL(url);
+    return u.host || url;
+  } catch (e) {
+    return String(url || '—').slice(0, 32);
+  }
+}
+
+function opticsFilterCss(cal) {
+  const c = cal || DEFAULT_OPTICS_CAL;
+  const br = Math.max(40, Math.min(250, (Number(c.brightness) || 100) + (Number(c.exposure) || 0) * 0.4));
+  const ct = Math.max(50, Math.min(200, Number(c.contrast) || 100));
+  const sat = c.ir_mode === 'on' ? 0 : Math.max(0, Math.min(250, Number(c.saturation) ?? 100));
+  return `brightness(${br}%) contrast(${ct}%) saturate(${sat}%)`;
+}
+
+function updateClock() {
+  const el = $('#foot-clock');
+  if (!el) return;
+  const d = new Date();
+  el.textContent = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
+}
+
+async function loadStatusVitals() {
+  let st;
+  try { st = await (await api('/api/status')).json(); } catch (e) { return; }
+  statusCache = st;
+  const cams = st.cameras || [];
+  const online = cams.filter((c) => c.running).length;
+  const recOn = cams.filter((c) => c.recording).length;
+  const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+  set('#vital-online', `${online}/${cams.length}`);
+  set('#vital-recording', String(recOn));
+  set('#vital-events', String(st.event_count ?? 0));
+  const used = fmtBytes(st.disk_usage_bytes || 0);
+  const cap = st.max_storage_bytes ? ` / ${fmtBytes(st.max_storage_bytes)}` : '';
+  set('#vital-storage', used);
+  set('#foot-host', `${location.host || 'rcam'} · v${st.version || '0'}`);
+  set('#foot-storage', `Storage: ${used}${cap}`);
+  renderCameraTree();
+}
+
+function renderCameraTree() {
+  const tree = $('#rc-tree');
+  const countEl = $('#tree-count');
+  if (!tree) return;
+  if (countEl) countEl.textContent = String(camerasCache.length);
+  tree.innerHTML = '';
+  if (!camerasCache.length) {
+    tree.innerHTML = '<p class="hint" style="padding:4px 6px">No cameras added.</p>';
+    return;
+  }
+  const stMap = new Map(((statusCache && statusCache.cameras) || []).map((c) => [c.id, c]));
+  const groupNames = new Map(groupsCache.map((g) => [String(g.id), g.name]));
+  const buckets = new Map();
+  for (const cam of camerasCache) {
+    const key = cam.group_id ? (groupNames.get(String(cam.group_id)) || 'Group') : 'Ungrouped';
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(cam);
+  }
+  for (const [label, list] of buckets.entries()) {
+    const gl = document.createElement('div');
+    gl.className = 'px-tree-group-label';
+    gl.textContent = `${label} (${list.length})`;
+    tree.appendChild(gl);
+    for (const cam of list) {
+      const s = stMap.get(cam.id);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'px-tree-item' + (cam.id === selectedCamId ? ' active' : '');
+      const dotCls = s && s.running ? 'rec' : (cam.recording ? 'on' : '');
+      b.innerHTML = `<span class="px-dot ${dotCls}"></span><span class="px-tree-name"></span><span class="px-tree-tag"></span>`;
+      b.querySelector('.px-tree-name').textContent = cam.name;
+      b.querySelector('.px-tree-tag').textContent = (cam.transport || 'tcp').toUpperCase();
+      b.addEventListener('click', () => selectCamera(cam.id));
+      tree.appendChild(b);
+    }
+  }
+}
+
+function gradeClass(grade) {
+  if (grade === 'Pass') return 'ok';
+  if (grade === 'Marginal') return 'warn';
+  if (grade === 'Fail') return 'crit';
+  return '';
+}
+
+function renderStudyBanner() {
+  const cam = camerasCache.find((c) => c.id === selectedCamId) || camerasCache[0] || null;
+  if (cam && !selectedCamId) selectedCamId = cam.id;
+  const nameEl = $('#study-cam-name');
+  if (!nameEl) return;
+  if (!cam) {
+    nameEl.textContent = 'No camera selected';
+    $('#study-cam-meta').textContent = 'Add a camera under Cameras';
+    $('#study-host').textContent = '—';
+    $('#study-vendor').textContent = '—';
+    $('#study-stream').textContent = '—';
+    $('#study-grade').textContent = 'Unprobed';
+    $('#study-grade').className = 'badge';
+    return;
+  }
+  const grp = groupsCache.find((g) => String(g.id) === String(cam.group_id));
+  nameEl.textContent = cam.name;
+  $('#study-cam-meta').textContent = `${grp ? grp.name + ' · ' : ''}${cam.recording ? 'Recording enabled' : 'Standby'}`;
+  $('#study-host').textContent = extractHost(cam.rtsp_url);
+  $('#study-vendor').textContent = (cam.vendor || 'generic').toUpperCase();
+  const probe = opticsProbes.get(cam.id);
+  $('#study-stream').textContent = probe && probe.width
+    ? `${probe.codec.toUpperCase()} ${probe.width}×${probe.height} @ ${probe.fps}`
+    : (cam.transport || 'tcp').toUpperCase();
+  const grade = probe ? probe.grade : 'Unprobed';
+  const gEl = $('#study-grade');
+  gEl.textContent = grade;
+  gEl.className = 'badge' + (gradeClass(grade) ? ' ' + gradeClass(grade) : '');
+}
+
+function selectCamera(camId) {
+  selectedCamId = camId;
+  document.querySelectorAll('#live-grid .tile').forEach((t) => {
+    t.classList.toggle('is-selected', t.dataset.cam === camId);
+  });
+  renderCameraTree();
+  renderStudyBanner();
+  if (activeTab === 'optics') {
+    const sel = $('#opt-cam');
+    if (sel) sel.value = camId;
+    renderOpticsTable();
+    renderOpticsBench();
+  }
+}
+
+function stopOpticsPlayer() {
+  if (optPlayer) {
+    optPlayer.stop();
+    optPlayer = null;
+  }
+}
+
+async function connectOpticsPreview(camId) {
+  stopOpticsPlayer();
+  const video = $('#opt-video');
+  const snap = $('#opt-snap');
+  if (!video || !snap) return;
+  if (!camId) {
+    video.classList.remove('hidden');
+    snap.classList.add('hidden');
+    return;
+  }
+  const showSnapFallback = async () => {
+    if (activeTab !== 'optics' || selectedCamId !== camId) return;
+    try {
+      const blob = await authBlob(`/api/cameras/${camId}/snapshot`);
+      if (activeTab !== 'optics' || selectedCamId !== camId) return;
+      if (snap.dataset.objUrl) URL.revokeObjectURL(snap.dataset.objUrl);
+      const url = URL.createObjectURL(blob);
+      snap.dataset.objUrl = url;
+      snap.src = url;
+      video.classList.add('hidden');
+      snap.classList.remove('hidden');
+    } catch (e) { /* leave dark well */ }
+  };
+  video.classList.remove('hidden');
+  snap.classList.add('hidden');
+  if (!window.MediaSource) { showSnapFallback(); return; }
+  const ms = new MediaSource();
+  video.src = URL.createObjectURL(ms);
+  let reader = null;
+  let closed = false;
+  let sb = null;
+  const stop = () => {
+    closed = true;
+    if (reader) { try { reader.cancel(); } catch (e) {} }
+    try { video.src = ''; } catch (e) {}
+  };
+  optPlayer = { stop };
+  ms.addEventListener('sourceopen', async () => {
+    for (const codec of MSE_CODECS) {
+      if (window.MediaSource.isTypeSupported(codec)) {
+        try { sb = ms.addSourceBuffer(codec); break; } catch (e) { sb = null; }
+      }
+    }
+    if (!sb) { stop(); showSnapFallback(); return; }
+    try {
+      const res = await fetch(`/api/cameras/${camId}/live`, { headers: { Authorization: 'Bearer ' + token() } });
+      if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+      reader = res.body.getReader();
+      video.play().catch(() => {});
+      pump(reader, video, ms, () => sb, () => closed);
+    } catch (e) {
+      stop();
+      showSnapFallback();
+    }
+  });
+}
+
+function buildGrayscaleWedge() {
+  const wedge = $('#opt-wedge');
+  if (!wedge || wedge.children.length) return;
+  for (let i = 0; i < 16; i++) {
+    const shade = Math.round((i / 15) * 255);
+    const bar = document.createElement('i');
+    bar.style.background = `rgb(${shade},${shade},${shade})`;
+    wedge.appendChild(bar);
+  }
+}
+
+function renderGopBar(probe) {
+  const bar = $('#opt-gop-bar');
+  const meta = $('#opt-gop-meta');
+  if (!bar) return;
+  bar.innerHTML = '';
+  if (!probe || !probe.gop_frames) {
+    if (meta) meta.textContent = 'No probe data';
+    return;
+  }
+  const gop = Math.max(4, Math.min(32, probe.gop_frames));
+  if (meta) meta.textContent = `GOP ${probe.gop_frames} f · KF ${probe.keyframe_s.toFixed(2)} s`;
+  for (let i = 0; i < 32; i++) {
+    const el = document.createElement('i');
+    const isKey = i % gop === 0;
+    if (isKey) el.className = 'px-key';
+    el.style.height = isKey ? '100%' : `${28 + ((i * 17) % 34)}%`;
+    bar.appendChild(el);
+  }
+}
+
+function renderJitterSparkline(camId, probe) {
+  const svg = $('#opt-jitter-svg');
+  const meta = $('#opt-jitter-meta');
+  if (!svg) return;
+  const hist = opticsJitterHistory.get(camId) || [];
+  if (probe && probe.probed_at && !probe.error) {
+    if (!hist.length || hist[hist.length - 1].at !== probe.probed_at) {
+      hist.push({ at: probe.probed_at, v: probe.jitter_ms });
+      if (hist.length > 20) hist.shift();
+      opticsJitterHistory.set(camId, hist);
+    }
+  }
+  const pts = hist.length ? hist.map((h) => h.v) : (probe && !probe.error ? [probe.jitter_ms] : []);
+  if (meta) meta.textContent = probe && !probe.error ? `${probe.jitter_ms.toFixed(2)} ms · ${pts.length} sample${pts.length === 1 ? '' : 's'}` : '—';
+  const maxVal = Math.max(18, ...pts);
+  const yFor = (v) => Number((78 - (Math.min(v, maxVal) / maxVal) * 66).toFixed(1));
+  const y6 = yFor(6);
+  const y15 = yFor(15);
+  const y0 = yFor(0);
+  let html =
+    `<line x1="34" y1="${y0}" x2="632" y2="${y0}" stroke="#cbd5e1" stroke-width="1"/>` +
+    `<line x1="34" y1="${y6}" x2="632" y2="${y6}" stroke="#92400e" stroke-dasharray="4 4" stroke-width="1"/>` +
+    `<line x1="34" y1="${y15}" x2="632" y2="${y15}" stroke="#be123c" stroke-dasharray="4 4" stroke-width="1"/>` +
+    `<text x="4" y="${y0 + 3}" fill="#4d5c71" font-size="10" font-family="monospace">0ms</text>` +
+    `<text x="4" y="${y6 + 3}" fill="#92400e" font-size="10" font-family="monospace">6ms</text>` +
+    `<text x="0" y="${y15 + 3}" fill="#be123c" font-size="10" font-family="monospace">15ms</text>`;
+  if (pts.length === 1) {
+    html += `<line x1="34" y1="${yFor(pts[0])}" x2="632" y2="${yFor(pts[0])}" stroke="#0f766e" stroke-width="1.5" stroke-opacity="0.35"/>` +
+      `<circle cx="333" cy="${yFor(pts[0])}" r="4.5" fill="#0f766e"/>`;
+  } else if (pts.length > 1) {
+    const poly = pts.map((v, i) => `${((i / (pts.length - 1)) * 586 + 40).toFixed(1)},${yFor(v)}`).join(' ');
+    html += `<polyline fill="none" stroke="#0f766e" stroke-width="2" points="${poly}"/>`;
+    const lastX = ((pts.length - 1) / (pts.length - 1)) * 586 + 40;
+    html += `<circle cx="${lastX.toFixed(1)}" cy="${yFor(pts[pts.length - 1])}" r="4" fill="#0f766e"/>`;
+  }
+  svg.innerHTML = html;
+}
+
+function readCalInputs() {
+  return {
+    exposure: Number($('#opt-exposure').value) || 0,
+    brightness: Number($('#opt-brightness').value) || 100,
+    contrast: Number($('#opt-contrast').value) || 100,
+    saturation: Number($('#opt-saturation').value) ?? 100,
+    ir_mode: $('#opt-ir').value || 'auto',
+    wdr: $('#opt-wdr').checked,
+    hdr: $('#opt-hdr').checked,
+  };
+}
+
+function writeCalInputs(cal) {
+  const c = Object.assign({}, DEFAULT_OPTICS_CAL, cal || {});
+  $('#opt-exposure').value = String(c.exposure);
+  $('#opt-brightness').value = String(c.brightness);
+  $('#opt-contrast').value = String(c.contrast);
+  $('#opt-saturation').value = String(c.saturation);
+  $('#opt-ir').value = c.ir_mode || 'auto';
+  $('#opt-wdr').checked = !!c.wdr;
+  $('#opt-hdr').checked = !!c.hdr;
+  applyOpticsPreviewFilter(c);
+}
+
+function applyOpticsPreviewFilter(cal) {
+  $('#opt-exposure-out').textContent = String(cal.exposure);
+  $('#opt-brightness-out').textContent = `${cal.brightness}%`;
+  $('#opt-contrast-out').textContent = `${cal.contrast}%`;
+  $('#opt-saturation-out').textContent = `${cal.saturation}%`;
+  const css = opticsFilterCss(cal);
+  const v = $('#opt-video');
+  const s = $('#opt-snap');
+  const w = $('#opt-wedge');
+  if (v) v.style.filter = css;
+  if (s) s.style.filter = css;
+  if (w) w.style.filter = css;
+}
+
+async function loadOpticsData() {
+  let data;
+  try { data = await (await api('/api/optics/diagnostics')).json(); } catch (e) { return; }
+  opticsProbes.clear();
+  opticsCals.clear();
+  for (const p of data.probes || []) opticsProbes.set(p.camera_id, p);
+  for (const [k, v] of Object.entries(data.calibrations || {})) opticsCals.set(k, v);
+}
+
+function renderOpticsTable() {
+  const tbody = $('#opt-rows');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  if (!camerasCache.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="hint">No cameras configured.</td></tr>';
+    return;
+  }
+  for (const cam of camerasCache) {
+    const p = opticsProbes.get(cam.id);
+    const tr = document.createElement('tr');
+    if (cam.id === selectedCamId) tr.className = 'px-on';
+    const codecRes = p && p.width ? `${p.codec.toUpperCase()} ${p.width}×${p.height} @ ${p.fps}` : (p && p.error ? p.error.slice(0, 42) : 'Not probed');
+    const gopKf = p && p.gop_frames ? `${p.gop_frames} f / ${p.keyframe_s.toFixed(2)} s` : '—';
+    const jitCls = p && !p.error ? (p.jitter_ms >= 15 ? 'crit' : (p.jitter_ms >= 6 ? 'warn' : '')) : '';
+    const lossCls = p && !p.error ? (p.packet_loss_pct >= 1 ? 'crit' : (p.packet_loss_pct >= 0.2 ? 'warn' : '')) : '';
+    const grade = p ? p.grade : 'Unprobed';
+    tr.innerHTML =
+      `<td><strong>${esc(cam.name)}</strong></td>` +
+      `<td class="mono">${esc(codecRes)}</td>` +
+      `<td class="px-num mono">${esc(gopKf)}</td>` +
+      `<td class="px-num mono ${jitCls}">${p && !p.error ? p.jitter_ms.toFixed(2) + ' ms' : '—'}</td>` +
+      `<td class="px-num mono ${lossCls}">${p && !p.error ? p.packet_loss_pct.toFixed(2) + '%' : '—'}</td>` +
+      `<td class="px-num mono">${p && p.bitrate_kbps ? p.bitrate_kbps + ' kbps' : '—'}</td>` +
+      `<td>${p && p.color_space ? `<span class="badge">${esc(p.color_space)}</span> ` : ''}${p && p.hdr ? '<span class="badge accent">HDR</span>' : ''}</td>` +
+      `<td><span class="badge ${gradeClass(grade)}">${esc(grade)}</span></td>` +
+      `<td><button type="button" class="mini opt-row-probe">Probe</button></td>`;
+    tr.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      selectCamera(cam.id);
+    });
+    tr.querySelector('.opt-row-probe').addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      await runOpticsProbe(cam.id);
+    });
+    tbody.appendChild(tr);
+  }
+}
+
+async function renderOpticsLogs() {
+  const tbody = $('#opt-log-rows');
+  if (!tbody) return;
+  if (!can('manage_system')) {
+    tbody.innerHTML = '<tr><td colspan="3" class="hint">System log requires admin access.</td></tr>';
+    return;
+  }
+  let logs;
+  try { logs = await (await api('/api/logs?limit=40')).json(); } catch (e) { return; }
+  const relevant = (logs || []).filter((l) => /probe|optics|calibration/i.test(l.action || ''));
+  tbody.innerHTML = relevant.length
+    ? relevant.slice(0, 12).map((l) =>
+        `<tr><td class="mono">${esc(fmtClock(l.created_at).slice(11, 19))}</td><td><span class="badge">${esc(l.action)}</span></td><td>${esc(l.detail || '')}</td></tr>`
+      ).join('')
+    : '<tr><td colspan="3" class="hint">Probe or save calibration to record entries.</td></tr>';
+}
+
+function renderOpticsBench() {
+  buildGrayscaleWedge();
+  const cam = camerasCache.find((c) => c.id === selectedCamId) || camerasCache[0] || null;
+  if (cam && !selectedCamId) selectedCamId = cam.id;
+  const label = $('#opt-well-label');
+  if (label) label.textContent = cam ? `${cam.name} · ${(cam.transport || 'tcp').toUpperCase()}` : 'No camera selected';
+  const probe = cam ? opticsProbes.get(cam.id) : null;
+  const cal = cam ? (opticsCals.get(cam.id) || DEFAULT_OPTICS_CAL) : DEFAULT_OPTICS_CAL;
+  writeCalInputs(cal);
+  const canEdit = can('manage_cameras') && !!cam;
+  $('#opt-cal-save').disabled = !canEdit;
+  $('#opt-cal-reset').disabled = !canEdit;
+  $('#opt-cal-undo').disabled = !canEdit || !opticsUndoMap.has(cam.id);
+  renderGopBar(probe);
+  renderJitterSparkline(cam ? cam.id : '', probe);
+  if (cam) connectOpticsPreview(cam.id);
+}
+
+async function runOpticsProbe(camId) {
+  if (!camId) return;
+  setStatus('#opt-status', `Probing ${camName(camId)}…`);
+  try {
+    const probe = await (await api(`/api/cameras/${camId}/optics/probe`, { method: 'POST' })).json();
+    opticsProbes.set(camId, probe);
+    selectedCamId = camId;
+    setStatus('#opt-status', `${camName(camId)}: ${probe.grade} (${probe.probe_ms} ms)`, probe.grade === 'Pass' ? 'ok' : (probe.grade === 'Fail' ? 'err' : ''));
+    renderStudyBanner();
+    renderOpticsTable();
+    renderGopBar(probe);
+    renderJitterSparkline(camId, probe);
+    renderOpticsLogs().catch(() => {});
+  } catch (e) { setStatus('#opt-status', e.message, 'err'); }
+}
+
+async function loadOptics() {
+  try { await refreshCameraCache(); } catch (e) { return; }
+  await loadOpticsData();
+  const sel = $('#opt-cam');
+  if (sel) {
+    populateCameraSelect(sel, camerasCache, false);
+    if (selectedCamId && [...sel.options].some((o) => o.value === selectedCamId)) sel.value = selectedCamId;
+    else if (sel.options.length) { selectedCamId = sel.value; }
+  }
+  renderStudyBanner();
+  renderOpticsTable();
+  renderOpticsBench();
+  renderOpticsLogs().catch(() => {});
+}
+
+$('#opt-cam').addEventListener('change', () => {
+  selectCamera($('#opt-cam').value);
+});
+$('#opt-probe-one').addEventListener('click', () => runOpticsProbe($('#opt-cam').value || selectedCamId));
+$('#opt-probe-all').addEventListener('click', async () => {
+  setStatus('#opt-status', 'Probing all visible cameras…');
+  try {
+    const res = await (await api('/api/optics/probe-all', { method: 'POST' })).json();
+    for (const p of res.probes || []) opticsProbes.set(p.camera_id, p);
+    setStatus('#opt-status', `Probed ${(res.probes || []).length} camera(s)`, 'ok');
+    renderStudyBanner();
+    renderOpticsTable();
+    const cur = opticsProbes.get(selectedCamId);
+    renderGopBar(cur);
+    renderJitterSparkline(selectedCamId, cur);
+    renderOpticsLogs().catch(() => {});
+  } catch (e) { setStatus('#opt-status', e.message, 'err'); }
+});
+
+['#opt-exposure', '#opt-brightness', '#opt-contrast', '#opt-saturation', '#opt-ir', '#opt-wdr', '#opt-hdr'].forEach((s) => {
+  $(s).addEventListener('input', () => applyOpticsPreviewFilter(readCalInputs()));
+});
+$('#opt-cal-save').addEventListener('click', async () => {
+  const camId = selectedCamId;
+  if (!camId) return;
+  const prev = Object.assign({}, opticsCals.get(camId) || DEFAULT_OPTICS_CAL);
+  const next = readCalInputs();
+  try {
+    const saved = await (await api(`/api/cameras/${camId}/optics/calibration`, {
+      method: 'PUT',
+      body: JSON.stringify(next),
+    })).json();
+    opticsUndoMap.set(camId, prev);
+    opticsCals.set(camId, saved);
+    $('#opt-cal-undo').disabled = false;
+    setStatus('#opt-cal-status', 'Calibration saved', 'ok');
+    renderOpticsLogs().catch(() => {});
+  } catch (e) { setStatus('#opt-cal-status', e.message, 'err'); }
+});
+$('#opt-cal-undo').addEventListener('click', async () => {
+  const camId = selectedCamId;
+  const prev = camId ? opticsUndoMap.get(camId) : null;
+  if (!prev) return;
+  writeCalInputs(prev);
+  opticsUndoMap.delete(camId);
+  $('#opt-cal-undo').disabled = true;
+  setStatus('#opt-cal-status', 'Restored previous values — click Save Calibration to persist');
+});
+$('#opt-cal-reset').addEventListener('click', () => {
+  if (!selectedCamId) return;
+  opticsUndoMap.set(selectedCamId, readCalInputs());
+  writeCalInputs(DEFAULT_OPTICS_CAL);
+  $('#opt-cal-undo').disabled = !can('manage_cameras');
+  setStatus('#opt-cal-status', 'Reset to defaults — click Save Calibration to persist');
+});
+
+$('#study-diagnose').addEventListener('click', () => switchTab('optics'));
+$('#live-alerts-toggle').addEventListener('click', () => {
+  const wrap = $('#live-layout-wrap');
+  const hidden = wrap.classList.toggle('no-alerts');
+  $('#live-alerts-toggle').textContent = hidden ? 'Show alerts' : 'Hide alerts';
+});
+document.querySelectorAll('#px-density .px-cc-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    liveDensity = btn.dataset.density || 'auto';
+    localStorage.setItem('rcam_density', liveDensity);
+    heroOverrideId = null;
+    applyDensityButtons();
+    if (activeTab === 'live') loadLive();
+  });
 });
 
 // ---- init / boot ----

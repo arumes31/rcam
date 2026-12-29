@@ -16,14 +16,14 @@ All four phases are implemented:
 - **Phase 3** — ONVIF discovery/PTZ/events, maps, layouts, I/O channels,
   privacy masks, OSD, fisheye, substream/dual recording, edge recording,
   time-lapse, xlsx import/IP scan, live broadcast, phone-as-camera ingest,
-  watermarked/protected downloads, merge/verify/transcode/sync, backup targets
-  (rsync/WebDAV/S3/Azure), remote archive rules, dual authorization, LDAP, account
-  activation schedules/inactivity sign-out, modes/geofencing, multi-site failover/
-  migration, log export/rotation/syslog.
-- **Phase 4 — analytics & utilities** — external HTTP analytics detector contract
-  (person/vehicle/plate/face/intrusion/loitering/crowd/vacancy/smoke/counting),
-  face profiles, analytics reports/search, SMS gateway, PWA, phone-as-camera ingest, device
-  scan/compat/checksum/transcode utilities.
+  share links, watermarked/protected downloads, merge/verify/transcode/sync,
+  backup targets (rsync/WebDAV/S3/Azure), remote archive rules, dual
+  authorization, LDAP, account activation schedules/inactivity sign-out,
+  modes/geofencing, multi-site failover/migration, log export/rotation/syslog.
+- **Phase 4 — analytics & utilities** — external HTTP analytics detector
+  contract (person/vehicle/plate/face/intrusion/loitering/crowd/vacancy/smoke/
+  counting), face profiles, analytics reports/search, SMS gateway, PWA,
+  phone-as-camera ingest, device scan/compat/checksum/transcode utilities.
 
 AI detection uses a pluggable external HTTP detector contract. There are no
 bundled ML models, proprietary cloud relays, or per-camera device licenses.
@@ -168,6 +168,32 @@ Each camera has a master `recording` switch plus these controls:
   `DELETE` to stop, `GET` for status.
 - PWA assets: `/manifest.json`, `/sw.js`, `/icon.svg`; installable from the
   browser with a cached app shell.
+- **Radiology PACS Precision UI**: clinical light workstation shell with
+  selected-camera study banner, live system vitals (`GET /api/status`, including
+  `max_storage_bytes`), hanging-protocol density selector (`Auto`, `1`, `2`, `5`
+  hero+priors with double-click hero swap, `10`, `12`), grouped camera rail with
+  caliper nav pointer, graduated X/Y rulers, recessed `#11161d` matted wells,
+  and per-tile hover HUD controls (mute, main/sub stream switch, snapshot,
+  record toggle, digital zoom, Optical Diag shortcut, fullscreen).
+
+## Optical diagnostics & calibration
+
+- **Optical Diag tab**: stream diagnostics matrix, live calibration well (MSE
+  with snapshot fallback), 16-step grayscale wedge, GOP frame structure bar,
+  arrival jitter sparkline, Exposure/Brightness/Contrast/Saturation/IR/WDR/HDR
+  controls with live preview, Undo/Reset, and Session Record log.
+- `GET /api/optics/diagnostics`: returns cached `ffprobe` results and saved
+  per-camera calibrations filtered by caller camera privileges (`PRIV_LIVE`).
+- `POST /api/cameras/{id}/optics/probe` and `POST /api/optics/probe-all`:
+  probe live streams via `ffprobe` (75 packets, 10 s timeout, concurrency 4,
+  capped at 24 cameras on probe-all) for codec, resolution, fps, pixel format,
+  color space/HDR, bitrate, GOP/keyframe interval, jitter, packet loss, and
+  `Pass` / `Marginal` / `Fail` grade.
+- `PUT /api/cameras/{id}/optics/calibration`: validates and persists per-camera
+  image calibration settings (`manage_cameras` + `PRIV_ALL`).
+- Stored under `settings` keys `optics_probes` and `optics_calibration` (no
+  schema migration required); all probe/calibration actions write to the
+  system log.
 
 ## Analytics
 

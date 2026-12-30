@@ -67,12 +67,14 @@ pub struct RecordSpec {
     pub clip_seconds: u32,
     pub time_lapse_seconds: Option<u64>,
     pub vf: Option<String>,
+    pub backup_url: Option<String>,
+    pub max_bitrate_kbps: Option<u32>,
 }
 
 impl RecordSpec {
     fn key(&self) -> String {
         format!(
-            "{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            "{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}",
             self.url,
             self.transport,
             self.mode,
@@ -80,7 +82,9 @@ impl RecordSpec {
             self.dual_recording,
             self.clip_seconds,
             self.time_lapse_seconds,
-            self.vf
+            self.vf,
+            self.backup_url,
+            self.max_bitrate_kbps
         )
     }
 }
@@ -171,7 +175,11 @@ impl RecorderManager {
             for id in remove {
                 if let Some(task) = tasks.remove(&id) {
                     task.stop.cancel();
-                    if task.mode == RecordMode::Motion {
+                    let stays_motion = desired
+                        .iter()
+                        .find(|(c, _)| c == &id)
+                        .is_some_and(|(_, spec)| spec.mode == RecordMode::Motion);
+                    if task.mode == RecordMode::Motion && !stays_motion {
                         let _ = std::fs::remove_dir_all(self.ring_dir(&id));
                     }
                 }
@@ -429,10 +437,12 @@ impl RecorderManager {
             camera_id.clone(),
             "main",
             spec.url.clone(),
+            spec.backup_url.clone(),
             spec.transport.clone(),
             spec.mode,
             spec.clip_seconds,
             spec.vf.clone(),
+            spec.max_bitrate_kbps,
             stop.clone(),
         );
         match sub {
@@ -441,10 +451,12 @@ impl RecorderManager {
                     camera_id,
                     "sub",
                     sub_url,
+                    None,
                     spec.transport.clone(),
                     spec.mode,
                     spec.clip_seconds,
                     spec.vf.clone(),
+                    spec.max_bitrate_kbps,
                     stop.clone(),
                 );
                 tokio::join!(main, sub_fut);
@@ -522,10 +534,12 @@ impl RecorderManager {
         camera_id: String,
         stream: &'static str,
         rtsp_url: String,
+        backup_url: Option<String>,
         transport: String,
         mode: RecordMode,
         clip_seconds: u32,
         vf: Option<String>,
+        max_bitrate_kbps: Option<u32>,
         stop: CancellationToken,
     ) {
         let is_main = stream == "main";
@@ -580,17 +594,31 @@ impl RecorderManager {
 
         let mut backoff = Duration::from_secs(1);
         let mut was_lost = false;
+        let mut open_gap_start: Option<String> = None;
+        let mut primary_failures: u32 = 0;
+        let mut use_backup = false;
         loop {
             if stop.is_cancelled() {
                 break;
             }
+            let active_url = if use_backup {
+                backup_url.as_deref().unwrap_or(&rtsp_url)
+            } else {
+                &rtsp_url
+            };
             let started = std::time::Instant::now();
             let pattern = if is_main {
                 dir.join("%Y%m%d-%H%M%S.mp4")
             } else {
                 dir.join("sub_%Y%m%d-%H%M%S.mp4")
             };
-            let args = recording_args(&rtsp_url, &transport, seg_secs, vf.as_deref());
+            let args = recording_args_with_bitrate(
+                active_url,
+                &transport,
+                seg_secs,
+                vf.as_deref(),
+                max_bitrate_kbps,
+            );
             let mut child = Command::new(&self.ffmpeg_path)
                 .args(&args)
                 .arg(pattern.to_string_lossy().to_string())
@@ -604,15 +632,6 @@ impl RecorderManager {
             let mut stderr_task = None;
             match &mut child {
                 Ok(c) => {
-                    if was_lost {
-                        was_lost = false;
-                        if is_main {
-                            let _ = self.trigger_tx.send(Trigger::CameraEvent {
-                                camera_id: camera_id.clone(),
-                                kind: "camera_resumed".into(),
-                            });
-                        }
-                    }
                     if let Some(stderr) = c.stderr.take() {
                         stderr_task = Some(tokio::spawn(async move {
                             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -650,11 +669,53 @@ impl RecorderManager {
                 }
             }
 
+            // ffmpeg starts even when the camera is down, so the link counts as
+            // online only once the process has survived for a while.
+            let link = |state: &str, reason: &str| {
+                if is_main {
+                    let now = chrono::Utc::now().timestamp();
+                    let conn = self.db.lock().unwrap();
+                    crate::security_ops::open_link_span(&conn, &camera_id, state, reason, now).ok();
+                }
+            };
             let status = match child.as_mut() {
                 Ok(c) => {
-                    tokio::select! {
-                        s = c.wait() => s.ok(),
-                        _ = stop.cancelled() => {
+                    let wait = async {
+                        let settle = Duration::from_secs(15);
+                        if let Ok(s) = tokio::time::timeout(settle, c.wait()).await {
+                            return s;
+                        }
+                        link("online", "");
+                        primary_failures = 0;
+                        if is_main {
+                            if let Some(gap_start) = open_gap_start.take() {
+                                let conn = self.db.lock().unwrap();
+                                crate::storage_ops::record_gap(
+                                    &conn,
+                                    &camera_id,
+                                    &gap_start,
+                                    Some(&db::now()),
+                                    "disconnect",
+                                )
+                                .ok();
+                            }
+                            if was_lost {
+                                was_lost = false;
+                                let _ = self.trigger_tx.send(Trigger::CameraEvent {
+                                    camera_id: camera_id.clone(),
+                                    kind: "camera_resumed".into(),
+                                });
+                            }
+                        }
+                        c.wait().await
+                    };
+                    let exited = tokio::select! {
+                        s = wait => Some(s.ok()),
+                        _ = stop.cancelled() => None,
+                    };
+                    match exited {
+                        Some(s) => s,
+                        None => {
                             let _ = c.start_kill();
                             let _ = c.wait().await;
                             None
@@ -663,15 +724,36 @@ impl RecorderManager {
                 }
                 Err(_) => None,
             };
+            let mut reason = "other";
             if let Some(t) = stderr_task
                 && let Ok(msg) = t.await
                 && !msg.is_empty()
             {
+                reason = crate::security_ops::link_reason(&msg);
                 tracing::debug!(camera = %camera_id, stream, "ffmpeg: {msg}");
             }
 
             if stop.is_cancelled() {
                 break;
+            }
+            if is_main && backup_url.is_some() {
+                if use_backup {
+                    use_backup = false;
+                    primary_failures = 0;
+                } else {
+                    primary_failures = primary_failures.saturating_add(1);
+                    if primary_failures >= 2 {
+                        use_backup = true;
+                        tracing::info!(camera = %camera_id, "switching to backup RTSP URL after {primary_failures} failures");
+                    }
+                }
+            }
+            link("offline", reason);
+            if is_main && open_gap_start.is_none() {
+                let start = db::now();
+                let conn = self.db.lock().unwrap();
+                crate::storage_ops::record_gap(&conn, &camera_id, &start, None, reason).ok();
+                open_gap_start = Some(start);
             }
             if !was_lost {
                 was_lost = true;
@@ -724,20 +806,34 @@ impl RecorderManager {
             }
         }
         if is_main {
-            db::insert_event(&self.db.lock().unwrap(), &camera_id, "recorder_stop", None).ok();
+            let conn = self.db.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            crate::security_ops::close_open_spans(&conn, &camera_id, now).ok();
+            if let Some(gap_start) = open_gap_start.take() {
+                crate::storage_ops::record_gap(
+                    &conn,
+                    &camera_id,
+                    &gap_start,
+                    Some(&db::now()),
+                    "stopped",
+                )
+                .ok();
+            }
+            db::insert_event(&conn, &camera_id, "recorder_stop", None).ok();
         }
         tracing::info!(camera = %camera_id, stream, "recorder stopped");
     }
 }
 
 /// ffmpeg ingest arguments for continuous/motion recording. When a video
-/// filter (`vf`: privacy masks, OSD, fisheye) is configured the stream is
-/// re-encoded; otherwise it is remuxed with `-c copy`.
-pub fn recording_args(
+/// filter (`vf`: privacy masks, OSD, fisheye) or `max_bitrate_kbps` cap is
+/// configured the stream is re-encoded; otherwise it is remuxed with `-c copy`.
+pub fn recording_args_with_bitrate(
     rtsp_url: &str,
     transport: &str,
     seg_secs: u32,
     vf: Option<&str>,
+    max_bitrate_kbps: Option<u32>,
 ) -> Vec<String> {
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
         .iter()
@@ -753,22 +849,39 @@ pub fn recording_args(
     }
     args.push("-i".into());
     args.push(rtsp_url.to_string());
-    if let Some(vf) = vf.filter(|v| !v.trim().is_empty()) {
+    let vf_clean = vf.filter(|v| !v.trim().is_empty());
+    let bitrate = max_bitrate_kbps.filter(|&k| k > 0);
+    if vf_clean.is_some() || bitrate.is_some() {
+        args.extend(["-map", "0:v:0", "-map", "0:a?"].map(String::from));
+        if let Some(vf) = vf_clean {
+            args.extend(["-vf", vf].map(String::from));
+        }
         args.extend(
             [
-                "-map", "0:v:0", "-map", "0:a?", "-vf", vf, "-c:v", "libx264", "-preset",
-                "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             ]
-            .iter()
-            .map(|s| s.to_string()),
+            .map(String::from),
         );
+        if let Some(kbps) = bitrate {
+            args.extend([
+                "-maxrate".into(),
+                format!("{kbps}k"),
+                "-bufsize".into(),
+                format!("{}k", kbps.saturating_mul(2)),
+            ]);
+        }
+        args.extend(["-c:a", "aac"].map(String::from));
     } else {
         args.extend(["-map", "0", "-c", "copy"].iter().map(|s| s.to_string()));
     }
     args.extend(
         [
+            "-flush_packets",
+            "1",
             "-f",
             "segment",
+            "-segment_format_options",
+            "movflags=+frag_keyframe+empty_moov+default_base_moof",
             "-segment_time",
             &seg_secs.to_string(),
             "-reset_timestamps",

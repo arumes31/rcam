@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +12,6 @@ use bytes::Bytes as RawBytes;
 use chrono::Local;
 use rusqlite::Connection;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::auth::{
@@ -126,6 +125,8 @@ pub enum ApiError {
     Forbidden(String),
     Unauthorized(String),
     BadGateway(String),
+    /// Message and `Retry-After` seconds.
+    TooManyRequests(String, u64),
     Internal(anyhow::Error),
 }
 
@@ -161,6 +162,14 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m),
             ApiError::BadGateway(m) => (StatusCode::BAD_GATEWAY, m),
+            ApiError::TooManyRequests(m, secs) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, secs.to_string())],
+                    Json(json!({ "error": m })),
+                )
+                    .into_response();
+            }
             ApiError::Internal(e) => {
                 tracing::error!(%e, "internal error");
                 (
@@ -324,6 +333,7 @@ struct LoginReq {
 
 async fn login(
     State(app): State<Arc<AppState>>,
+    Extension(crate::security_ops::ClientIp(ip)): Extension<crate::security_ops::ClientIp>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let username = req
@@ -332,8 +342,16 @@ async fn login(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("admin");
+    let guard = crate::security_ops::access_guard();
+    let ip_text = ip.map(|ip| ip.to_string()).unwrap_or_default();
     let user = {
         let conn = app.db.lock().unwrap();
+        guard
+            .check_allowed(&conn, ip, username)
+            .map_err(|(_, msg, retry)| match retry {
+                Some(secs) => ApiError::TooManyRequests(msg, secs),
+                None => ApiError::Forbidden(msg),
+            })?;
         db::get_user_by_username(&conn, username)?
     };
     let valid = user
@@ -355,11 +373,15 @@ async fn login(
                 Ok(crate::ldap::LdapOutcome::Authenticated(identity)) => {
                     let conn = app.db.lock().unwrap();
                     match db::get_user_by_username(&conn, username)? {
-                        Some(u) if u.enabled => {
+                        Some(u) if u.enabled && !u.ldap_dn.trim().is_empty() => {
                             db::update_user_security(&conn, u.id, None, None, Some(&identity.dn))?;
                             found = Some(u);
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            tracing::warn!(
+                                "LDAP login blocked for local-only account '{username}'"
+                            );
+                        }
                         None if ldap_cfg.auto_provision => {
                             let hash = hash_password(&uuid::Uuid::new_v4().to_string())?;
                             let role =
@@ -387,7 +409,8 @@ async fn login(
     let Some(user) = user.filter(|u| u.enabled) else {
         {
             let conn = app.db.lock().unwrap();
-            log_op(&conn, username, "login_failed", None);
+            guard.record_failure(&conn, ip, username);
+            db::log_system_from(&conn, username, "login_failed", None, &ip_text)?;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
         return Err(ApiError::Unauthorized(
@@ -449,21 +472,24 @@ async fn login(
             }
         };
         if failed {
+            guard.record_failure(&app.db.lock().unwrap(), ip, username);
             tokio::time::sleep(Duration::from_millis(250)).await;
             return Err(ApiError::Unauthorized("invalid 2FA code".into()));
         }
     }
     let role = Role::parse(&user.role)
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("user has invalid role")))?;
+    guard.record_success(ip, username);
     let token = app.tokens.issue(user.id);
     {
         let conn = app.db.lock().unwrap();
-        log_op(
+        db::log_system_from(
             &conn,
             &user.username,
             "login",
             Some(if ldap_used { "ldap" } else { "local" }),
-        );
+            &ip_text,
+        )?;
     }
     Ok(Json(json!({
         "token": token,
@@ -848,11 +874,36 @@ struct RecordingToggle {
     recording: bool,
 }
 
+fn maybe_redact_camera(mut cam: Camera, user: &AuthUser, non_admin_api_key: bool) -> Camera {
+    if !user.role.can_manage_cameras() || non_admin_api_key {
+        cam.rtsp_url = crate::security_ops::redact_url(&cam.rtsp_url);
+        cam.substream_url = cam
+            .substream_url
+            .map(|s| crate::security_ops::redact_url(&s));
+        cam.event_token.clear();
+        cam.onvif_username = None;
+        cam.onvif_password.clear();
+        cam.analytics_config = crate::security_ops::redact_json(&cam.analytics_config);
+    }
+    cam
+}
+
+fn is_non_admin_api_key(conn: &Connection, headers: &HeaderMap) -> bool {
+    let Some(raw) = bearer(headers).filter(|t| t.starts_with(crate::security_ops::API_KEY_PREFIX))
+    else {
+        return false;
+    };
+    crate::security_ops::lookup_api_key(conn, raw)
+        .is_some_and(|(_, _, scopes)| !scopes.iter().any(|s| s == "admin"))
+}
+
 async fn list_cameras(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Vec<Camera>>> {
     let conn = app.db.lock().unwrap();
+    let non_admin_key = is_non_admin_api_key(&conn, &headers);
     let cams = db::list_cameras(&conn)?;
     let visible: Vec<Camera> = if user.role.unrestricted_cameras() {
         cams
@@ -860,7 +911,10 @@ async fn list_cameras(
         cams.into_iter()
             .filter(|c| auth::privilege_for(&conn, &user, &c.id) != 0)
             .collect()
-    };
+    }
+    .into_iter()
+    .map(|c| maybe_redact_camera(c, &user, non_admin_key))
+    .collect();
     Ok(Json(visible))
 }
 
@@ -982,16 +1036,9 @@ async fn add_camera(
         ..Default::default()
     };
     db::update_camera(&conn, &id, &patch)?;
-    // A manager who creates a camera gets full privileges on it.
+    // A manager who creates a camera gets full privileges on it without wiping existing grants.
     if !user.role.unrestricted_cameras() {
-        db::set_permissions(
-            &conn,
-            user.id,
-            &[Permission {
-                camera_id: id.clone(),
-                privilege: PRIV_ALL,
-            }],
-        )?;
+        db::grant_permission(&conn, user.id, &id, PRIV_ALL)?;
     }
     log_op(&conn, &user.username, "camera_add", Some(name));
     let cam = db::get_camera(&conn, &id)?
@@ -1002,12 +1049,14 @@ async fn add_camera(
 async fn get_camera_handler(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Camera>> {
     let conn = app.db.lock().unwrap();
+    let non_admin_key = is_non_admin_api_key(&conn, &headers);
     require_camera_access(&conn, &user, &id)?;
     db::get_camera(&conn, &id)?
-        .map(Json)
+        .map(|c| Json(maybe_redact_camera(c, &user, non_admin_key)))
         .ok_or_else(|| ApiError::NotFound("camera not found".into()))
 }
 
@@ -1192,6 +1241,21 @@ async fn delete_camera_handler(
     {
         let conn = app.db.lock().unwrap();
         require_camera_access(&conn, &user, &id)?;
+        let rec_ids: Vec<(i64, bool)> = conn
+            .prepare("SELECT id, locked != 0 FROM recordings WHERE camera_id = ?1")?
+            .query_map(rusqlite::params![&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (rid, locked) in rec_ids {
+            if locked {
+                return Err(bad("camera has locked recordings"));
+            }
+            if !crate::forensics::is_recording_held(&conn, rid)?.is_empty() {
+                return Err(bad("camera has recordings held by a case"));
+            }
+            if crate::forensics::protection_hash(&conn, rid)?.is_some() {
+                return Err(bad("camera has password-protected recordings"));
+            }
+        }
         db::delete_camera(&conn, &id)?;
         // shortcut: recording files are left on disk for evidence retention;
         // delete the camera folder manually to reclaim the space.
@@ -1202,6 +1266,7 @@ async fn delete_camera_handler(
         log_op(&conn, &user.username, "camera_delete", Some(&id));
     }
     app.recorder.stop(&id);
+    crate::live_ops::hub().drop_camera(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1248,7 +1313,7 @@ struct StreamQuery {
     audio: Option<String>,
 }
 
-fn append_rotation_vf(vf: Option<String>, rotation_deg: u16) -> Option<String> {
+pub(crate) fn append_rotation_vf(vf: Option<String>, rotation_deg: u16) -> Option<String> {
     // Rotate before masks/OSD so coordinates drawn on the rotated preview align.
     match (crate::hardware_ops::rotation_vf(rotation_deg), vf) {
         (Some(rot), Some(base)) => Some(format!("{rot},{base}")),
@@ -1291,110 +1356,17 @@ async fn snapshot(
         .unwrap())
 }
 
-/// Live H.264 view as fragmented MP4 over HTTP (played by MSE in the browser).
+/// Live H.264 view as fragmented MP4 over HTTP (served via shared live hub).
 async fn live(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> ApiResult<Response> {
-    let (cam, vf) = {
-        let conn = app.db.lock().unwrap();
-        require_camera_priv(&conn, &user, &id, PRIV_LIVE)?;
-        let cam = db::get_camera(&conn, &id)?
-            .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
-        let masks = crate::cam_ops::masks_for_camera(&conn, &id).unwrap_or_default();
-        let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &id, 5);
-        let rot = crate::hardware_ops::hardware_config_for(&conn, &id).rotation_deg;
-        let vf = append_rotation_vf(crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active), rot);
-        (cam, vf)
-    };
     let use_sub = q.stream.as_deref() == Some("sub");
     let want_audio = matches!(q.audio.as_deref(), Some("1") | Some("true"));
-    let url = if use_sub {
-        cam.substream_url.as_deref().unwrap_or(&cam.rtsp_url)
-    } else {
-        cam.rtsp_url.as_str()
-    };
-    let mut args = media::input_args(url, &cam.transport);
-    args.push("-nostdin".into());
-    if let Some(vf) = vf.as_deref() {
-        args.extend(["-vf".into(), vf.to_string()]);
-    }
-    args.extend(["-map".into(), "0:v:0".into()]);
-    if want_audio {
-        args.extend([
-            "-map".into(),
-            "0:a:0?".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "64k".into(),
-        ]);
-    } else {
-        args.push("-an".into());
-    }
-    args.extend(
-        [
-            "-c:v",
-            "copy",
-            "-f",
-            "mp4",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "pipe:1",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    // Copy with -vf needs re-encoding; filtered live uses ultrafast x264.
-    if vf.is_some() {
-        let pos = args.iter().position(|a| a == "copy").unwrap_or(args.len());
-        args.splice(
-            pos..=pos,
-            [
-                "libx264".to_string(),
-                "-preset".to_string(),
-                "ultrafast".to_string(),
-                "-tune".to_string(),
-                "zerolatency".to_string(),
-            ],
-        );
-    }
-    let mut child = tokio::process::Command::new(&app.cfg.ffmpeg_path)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("spawn ffmpeg: {e}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no stdout")))?;
-    // The child handle rides along in the stream state: when the client
-    // disconnects the stream (and child) is dropped, and kill_on_drop
-    // terminates ffmpeg.
-    let stream = futures::stream::try_unfold(
-        (tokio::io::BufReader::new(stdout), child),
-        |(mut reader, child)| async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            match reader.read(&mut buf).await {
-                Ok(0) => Ok(None),
-                Ok(n) => {
-                    buf.truncate(n);
-                    Ok(Some((Bytes::from(buf), (reader, child))))
-                }
-                Err(e) => Err(e),
-            }
-        },
-    );
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, "video/mp4")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(stream))
-        .unwrap())
+    crate::live_ops::live_response(&app, &user, &headers, &id, use_sub, want_audio).await
 }
 
 // ---- recordings ----
@@ -1467,13 +1439,14 @@ async fn serve_recording(
             _ => false,
         };
         if !sig_ok {
-            let user = auth::authenticate_bearer(&app, &headers).map_err(|(s, m)| {
-                if s == StatusCode::FORBIDDEN {
-                    ApiError::Forbidden(m.into())
-                } else {
-                    ApiError::Unauthorized(m.into())
-                }
-            })?;
+            let user = auth::authenticate_bearer(&app, &headers, "GET", &format!("/{rel}"))
+                .map_err(|(s, m)| {
+                    if s == StatusCode::FORBIDDEN {
+                        ApiError::Forbidden(m.into())
+                    } else {
+                        ApiError::Unauthorized(m.into())
+                    }
+                })?;
             let conn = app.db.lock().unwrap();
             let rec_cam: Option<String> = conn
                 .query_row(
@@ -1519,6 +1492,21 @@ async fn delete_recording(
         if rec.locked {
             return Err(bad("recording is locked"));
         }
+        if !crate::forensics::is_recording_held(&conn, id)?.is_empty() {
+            return Err(bad("recording is held by a case"));
+        }
+        if crate::forensics::protection_hash(&conn, id)?.is_some() {
+            return Err(bad(
+                "recording is password protected; remove protection before deleting",
+            ));
+        }
+        crate::forensics::remove_frames_for_recording_window(
+            &conn,
+            &app.cfg.data_dir,
+            &rec.camera_id,
+            &rec.started_at,
+            app.cfg.segment_seconds,
+        );
         db::delete_recording(&conn, id, false)?;
         log_op(
             &conn,
@@ -1544,10 +1532,16 @@ async fn lock_recording(
     Path(id): Path<i64>,
     Json(req): Json<LockReq>,
 ) -> ApiResult<StatusCode> {
+    if !req.locked {
+        require_cap(&user, user.role.can_manage_cameras(), "unlock recordings")?;
+    }
     let conn = app.db.lock().unwrap();
     let rec = db::get_recording(&conn, id)?
         .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
     require_camera_priv(&conn, &user, &rec.camera_id, PRIV_PLAYBACK)?;
+    if !req.locked && !crate::forensics::is_recording_held(&conn, id)?.is_empty() {
+        return Err(bad("recording is held by a case and cannot be unlocked"));
+    }
     db::set_recording_locked(&conn, id, req.locked)?;
     log_op(
         &conn,
@@ -2652,6 +2646,7 @@ async fn list_logs(
 // ---- background workers ----
 
 fn reconcile_once(app: &AppState) {
+    let vol_online = crate::storage_ops::volume_online_cached();
     let cameras = {
         let conn = app.db.lock().unwrap();
         db::list_cameras(&conn).unwrap_or_default()
@@ -2661,8 +2656,14 @@ fn reconcile_once(app: &AppState) {
     let mut desired_motion = Vec::with_capacity(cameras.len());
     {
         let conn = app.db.lock().unwrap();
+        let policies = crate::storage_ops::all_policies(&conn);
         for cam in &cameras {
-            let mode = desired_mode(cam, &local, app.recorder.override_active(&cam.id));
+            let mode = if vol_online {
+                desired_mode(cam, &local, app.recorder.override_active(&cam.id))
+            } else {
+                crate::recorder::RecordMode::Off
+            };
+            let policy = policies.get(&cam.id);
             let masks = crate::cam_ops::masks_for_camera(&conn, &cam.id).unwrap_or_default();
             let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &cam.id, 5);
             let rot = crate::hardware_ops::hardware_config_for(&conn, &cam.id).rotation_deg;
@@ -2683,6 +2684,12 @@ fn reconcile_once(app: &AppState) {
                     clip_seconds,
                     time_lapse_seconds,
                     vf,
+                    backup_url: policy
+                        .and_then(|p| p.backup_rtsp_url.clone())
+                        .filter(|u| !u.trim().is_empty()),
+                    max_bitrate_kbps: policy
+                        .and_then(|p| p.max_bitrate_kbps)
+                        .and_then(|v| u32::try_from(v).ok()),
                 },
             ));
             desired_motion.push((
@@ -2698,7 +2705,41 @@ fn reconcile_once(app: &AppState) {
 }
 
 pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
+    crate::storage_ops::refresh_volume_online(&app);
+    crate::storage_ops::spawn_volume_probe(app.clone());
     automation::spawn_worker(app.clone(), rx);
+    crate::live_ops::spawn_worker(app.clone());
+    crate::telemetry::spawn_retry_worker(app.clone());
+
+    // Link spans left open by a crash end at the last heartbeat.
+    {
+        let app = app.clone();
+        {
+            let conn = app.db.lock().unwrap();
+            let beat = db::get_setting(&conn, "link_heartbeat").ok().flatten();
+            let beat: i64 = beat.and_then(|s| s.parse().ok()).unwrap_or(0);
+            conn.execute(
+                "UPDATE camera_link_spans SET ended_at = MAX(started_at, ?1) WHERE ended_at IS NULL",
+                [beat],
+            )
+            .ok();
+        }
+        tokio::spawn(async move {
+            loop {
+                {
+                    let conn = app.db.lock().unwrap();
+                    let now = chrono::Utc::now().timestamp();
+                    db::set_setting(&conn, "link_heartbeat", &now.to_string()).ok();
+                    conn.execute(
+                        "DELETE FROM camera_link_spans WHERE ended_at < ?1",
+                        [now - 400 * 86_400],
+                    )
+                    .ok();
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
     crate::cam_ops::spawn_worker(app.clone());
     crate::onvif::spawn_worker(app.clone());
     crate::media_ops::spawn_worker(app.clone());
@@ -2716,6 +2757,7 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
             loop {
                 tick.tick().await;
                 reconcile_once(&app);
+                crate::telemetry::mark_reconcile_tick();
             }
         });
     }
@@ -2747,54 +2789,41 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
-                let conn = app.db.lock().unwrap();
-                let Ok(recs) = db::all_recordings(&conn) else {
-                    continue;
-                };
-                let cutoffs = db::retention_cutoffs(&conn).unwrap_or_default();
-                let sub_cutoffs = db::sub_retention_cutoffs(&conn).unwrap_or_default();
-                let quotas = db::quota_cutoffs(&conn).unwrap_or_default();
-                let mut ids = db::select_expired_by_age_streams(
-                    &recs,
-                    chrono::Utc::now(),
-                    app.cfg.retention_days,
-                    &cutoffs,
-                    &sub_cutoffs,
-                );
-                if app.cfg.max_storage_gb > 0 {
-                    ids.extend(db::select_over_budget(
-                        &recs,
-                        app.cfg.max_storage_gb.saturating_mul(1024 * 1024 * 1024),
-                    ));
+                let app = app.clone();
+                let run = tokio::task::spawn_blocking(move || {
+                    let conn = crate::storage_ops::open_connection(&app)?;
+                    crate::storage_ops::run_retention_plan(&conn, &app, false, chrono::Utc::now())
+                });
+                match run.await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::error!("retention failed: {e}"),
+                    Err(e) => tracing::error!("retention task failed: {e}"),
                 }
-                if !quotas.is_empty() {
-                    ids.extend(db::select_over_camera_quota(&recs, &quotas));
-                }
-                // orphan rows whose files are gone
-                for r in &recs {
-                    if !app.cfg.data_dir.join(&r.path).exists() {
-                        ids.push(r.id);
-                    }
-                }
-                ids.sort_unstable();
-                ids.dedup();
-                if ids.is_empty() {
-                    continue;
-                }
-                let mut deleted_files = 0u64;
-                for r in recs.iter().filter(|r| ids.contains(&r.id)) {
-                    if std::fs::remove_file(app.cfg.data_dir.join(&r.path)).is_ok() {
-                        deleted_files += 1;
-                    }
-                    crate::timeline_ops::remove_storyboard(&app.cfg.data_dir, r.id);
-                }
-                match db::delete_recordings_by_id(&conn, &ids) {
-                    Ok(n) => {
+            }
+        });
+    }
+
+    // Analytics snapshot + event retention (hourly, own SQLite connection).
+    {
+        let data_dir = app.cfg.data_dir.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                let dir = data_dir.clone();
+                let run = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, u64)> {
+                    let conn = rusqlite::Connection::open(dir.join("rcam.db"))?;
+                    conn.busy_timeout(Duration::from_secs(5))?;
+                    crate::watchlists::prune_expired_snapshots_and_events(&conn, &dir)
+                });
+                match run.await {
+                    Ok(Ok((files, rows))) if files > 0 || rows > 0 => {
                         tracing::info!(
-                            "retention: removed {n} recording(s), {deleted_files} file(s)"
-                        )
+                            "analytics retention: removed {files} file(s), {rows} row(s)"
+                        );
                     }
-                    Err(e) => tracing::error!("retention cleanup failed: {e}"),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::error!("analytics retention failed: {e}"),
+                    Err(e) => tracing::error!("analytics retention task failed: {e}"),
                 }
             }
         });
@@ -2871,6 +2900,9 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/dashboard-account.js", get(dashboard_account_js))
         .route("/playback-cases.js", get(playback_cases_js))
         .route("/canvas-editors.js", get(canvas_editors_js))
+        .route("/operator-ops.js", get(operator_ops_js))
+        .route("/forensics-analytics.js", get(forensics_analytics_js))
+        .route("/fleet-security.js", get(fleet_security_js))
         .route("/style.css", get(style_css))
         .route("/manifest.json", get(manifest_json))
         .route("/sw.js", get(service_worker))
@@ -2886,6 +2918,12 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(crate::cases::router())
         .merge(crate::timeline_ops::router())
         .merge(crate::integrations::router())
+        .merge(crate::forensics::router())
+        .merge(crate::live_ops::router())
+        .merge(crate::storage_ops::router())
+        .merge(crate::watchlists::router())
+        .merge(crate::telemetry::router())
+        .merge(crate::security_ops::router())
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             require_auth,
@@ -2898,6 +2936,9 @@ const APP_JS: &str = include_str!("../web/app.js");
 const DASHBOARD_ACCOUNT_JS: &str = include_str!("../web/dashboard-account.js");
 const PLAYBACK_CASES_JS: &str = include_str!("../web/playback-cases.js");
 const CANVAS_EDITORS_JS: &str = include_str!("../web/canvas-editors.js");
+const OPERATOR_OPS_JS: &str = include_str!("../web/operator-ops.js");
+const FORENSICS_ANALYTICS_JS: &str = include_str!("../web/forensics-analytics.js");
+const FLEET_SECURITY_JS: &str = include_str!("../web/fleet-security.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const MANIFEST_JSON: &str = include_str!("../web/manifest.json");
 const SERVICE_WORKER: &str = include_str!("../web/sw.js");
@@ -2938,6 +2979,27 @@ async fn canvas_editors_js() -> Response {
         .unwrap()
 }
 
+async fn operator_ops_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(OPERATOR_OPS_JS))
+        .unwrap()
+}
+
+async fn forensics_analytics_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(FORENSICS_ANALYTICS_JS))
+        .unwrap()
+}
+
+async fn fleet_security_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(FLEET_SECURITY_JS))
+        .unwrap()
+}
+
 async fn style_css() -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "text/css")
@@ -2969,6 +3031,7 @@ async fn icon_svg() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use axum::http::Request;
     use tower::ServiceExt;
 

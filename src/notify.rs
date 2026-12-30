@@ -382,6 +382,14 @@ fn has_channel(channels: &[String], name: &str) -> bool {
 /// Deliver a notification over the requested channels. Never fails the caller;
 /// per-channel errors are recorded in the system log and tracing.
 pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: NotificationPayload) {
+    let cam_opt = (!payload.camera_id.is_empty() && payload.camera_id != "external")
+        .then_some(payload.camera_id.as_str());
+    {
+        let conn = app.db.lock().unwrap();
+        if crate::telemetry::is_suppressed(&conn, cam_opt, chrono::Utc::now()) {
+            return;
+        }
+    }
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let camera_name = if payload.camera_name.trim().is_empty() {
         if payload.camera_id.is_empty() || payload.camera_id == "external" {
@@ -435,25 +443,45 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
         && !payload.camera_id.is_empty()
         && payload.camera_id != "external"
     {
-        let url = {
+        let cam_vf = {
             let conn = app.db.lock().unwrap();
             db::get_camera(&conn, &payload.camera_id)
                 .ok()
                 .flatten()
-                .map(|c| c.rtsp_url)
+                .map(|c| {
+                    let masks = crate::cam_ops::masks_for_camera(&conn, &payload.camera_id)
+                        .unwrap_or_default();
+                    let dyn_active =
+                        crate::cam_ops::dynamic_mask_active(&conn, &payload.camera_id, 5);
+                    let rot = crate::hardware_ops::hardware_config_for(&conn, &payload.camera_id)
+                        .rotation_deg;
+                    let vf = crate::api::append_rotation_vf(
+                        crate::cam_ops::vf_for_camera(&c, &masks, dyn_active),
+                        rot,
+                    );
+                    (c.rtsp_url, c.transport, vf)
+                })
         };
-        if let Some(url) = url {
-            match media::save_snapshot(
+        if let Some((url, transport, vf)) = cam_vf {
+            match media::capture_snapshot_filtered(
                 &app.cfg.ffmpeg_path,
                 &url,
-                &app.cfg.data_dir,
-                &payload.camera_id,
+                &transport,
+                vf.as_deref(),
             )
             .await
             {
-                Ok((rel, bytes)) => {
-                    snapshot_rel = Some(rel);
-                    snapshot_bytes = Some(bytes);
+                Ok(bytes) => {
+                    match media::write_snapshot(&app.cfg.data_dir, &payload.camera_id, &bytes).await
+                    {
+                        Ok(rel) => {
+                            snapshot_rel = Some(rel);
+                            snapshot_bytes = Some(bytes);
+                        }
+                        Err(e) => {
+                            tracing::warn!(camera = %payload.camera_id, "snapshot save for notification failed: {e}");
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(camera = %payload.camera_id, "snapshot capture for notification failed: {e}");
@@ -510,13 +538,15 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
             }
             let formatted =
                 crate::integrations::format_webhook_payload(&hook.preset, &hook_payload);
-            if let Err(e) = send_webhook(&app.http_no_redirect, &hook.url, &formatted).await {
-                tracing::warn!(webhook = %hook.name, "webhook notification failed: {e}");
-                log_system(
-                    app,
-                    "notification_webhook_failed",
-                    &format!("{} ({}): {e}", hook.name, hook.url),
-                );
+            let conn = app.db.lock().unwrap();
+            if let Err(e) = crate::telemetry::enqueue_webhook_delivery(
+                &conn,
+                Some(hook.id),
+                &hook.url,
+                &hook.preset,
+                &formatted.to_string(),
+            ) {
+                tracing::warn!(webhook = %hook.name, "webhook enqueue failed: {e}");
             }
         }
     }

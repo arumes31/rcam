@@ -71,24 +71,6 @@ pub async fn capture_snapshot_filtered(
     Ok(out.stdout)
 }
 
-/// Grab a single JPEG frame (RTSP/tcp default, no filters).
-pub async fn capture_snapshot(ffmpeg: &str, rtsp_url: &str) -> Result<Vec<u8>> {
-    capture_snapshot_filtered(ffmpeg, rtsp_url, "tcp", None).await
-}
-
-/// Capture a snapshot and persist it under `<data_dir>/snapshots/`.
-/// Returns the path relative to the data dir and the JPEG bytes.
-pub async fn save_snapshot(
-    ffmpeg: &str,
-    rtsp_url: &str,
-    data_dir: &Path,
-    camera_id: &str,
-) -> Result<(String, Vec<u8>)> {
-    let bytes = capture_snapshot(ffmpeg, rtsp_url).await?;
-    let rel = write_snapshot(data_dir, camera_id, &bytes).await?;
-    Ok((rel, bytes))
-}
-
 /// Persist JPEG bytes as a snapshot file; returns the relative path.
 pub async fn write_snapshot(data_dir: &Path, camera_id: &str, bytes: &[u8]) -> Result<String> {
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");

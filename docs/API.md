@@ -2,9 +2,18 @@
 
 All `/api/*` routes except `POST /api/login` and `GET /api/time` require `Authorization: Bearer <token>`.
 
-Public routes: `/hooks/{token}`, `/hooks/camera/{token}`, `/io/{token}`, `/livecam/{token}*`, `/share/{token}*`, PWA assets (`/manifest.json`, `/sw.js`, `/icon.svg`), `/app.js`, `/dashboard-account.js`, `/playback-cases.js`, `/canvas-editors.js`, and `/style.css`.
+Public routes: `/healthz`, `/readyz`, `/hooks/{token}`, `/hooks/camera/{token}`, `/io/{token}`, `/livecam/{token}*`, `/share/{token}*`, PWA assets (`/manifest.json`, `/sw.js`, `/icon.svg`), `/app.js`, `/dashboard-account.js`, `/playback-cases.js`, `/canvas-editors.js`, `/operator-ops.js`, `/forensics-analytics.js`, `/fleet-security.js`, and `/style.css`.
 
-`/recordings/*` requires either `Authorization: Bearer <token>` (checked for per-camera `PRIV_PLAYBACK`) or an HMAC-SHA256 signed query (`?exp=<unix>&sig=<hex>`) unless `public_recordings = true`.
+`/recordings/*` and `/snapshots/*` require either `Authorization: Bearer <token>` (checked for per-camera `PRIV_PLAYBACK` / `PRIV_SNAPSHOT`, `read` scope for API keys) or an HMAC-SHA256 signed query (`?exp=<unix>&sig=<hex>`) unless `public_recordings = true` (recordings only).
+
+### Phase 9 Live Ops, Forensics, Storage, Watchlists, Fleet Security & Telemetry
+Full interactive OpenAPI 3.1 schema is served at `GET /api/openapi.json`.
+- **Live Ops (`src/live_ops.rs`)**: `GET /api/live/sessions`, `GET|PUT /api/live/settings`, `GET /api/cameras/{id}/replay?seconds=5..120`, `GET /api/events/stream` (SSE with `Last-Event-ID`), `GET /api/alarms`, `POST /api/alarms/{event_id}/ack|snooze|close`, `GET|PUT /api/me/workspace`, `GET|POST /api/guard-tours`, `DELETE /api/guard-tours/{id}`, `POST /api/guard-tours/{id}/run`
+- **Forensics (`src/forensics.rs`)**: `GET /api/recordings/{id}/hold`, `GET /api/events/{id}/frame?w=320|640|1280`, `GET /api/review/queue`, `GET /api/review/summary`, `POST /api/review/mark`, `GET /api/cases/{id}/bundle` (ZIP), `POST /api/recordings/redact`, `GET /api/bookmarks/search`, `GET /api/recordings/density`
+- **Storage (`src/storage_ops.rs`)**: `GET /api/storage/volumes`, `POST /api/storage/volumes/default/adopt`, `POST /api/storage/retention/run` (`dry_run` defaults `true`), `GET|POST /api/storage/pools`, `DELETE /api/storage/pools/{id}`, `POST /api/storage/reclaim-orphans`, `GET|PUT /api/cameras/{id}/storage-policy`, `GET /api/recordings/gaps`, `POST /api/recordings/{id}/repair`
+- **Watchlists & Analytics (`src/watchlists.rs`)**: `GET /api/events/{id}`, `POST /api/events/{id}/verdict`, `GET /snapshots/{file}`, `GET|PUT /api/analytics/retention`, `GET|POST /api/watchlists/plates`, `PUT|DELETE /api/watchlists/plates/{id}`, `GET /api/watchlists/plates/history`, `GET|POST /api/analytics/occupancy`, `DELETE /api/analytics/occupancy/{id}`, `POST /api/analytics/occupancy/{id}/reset`, `GET /api/analytics/export`
+- **Security & Fleet (`src/security_ops.rs`)**: `GET|POST /api/keys`, `DELETE /api/keys/{id}`, `GET|PUT /api/security/access`, `GET /api/security/lockouts`, `DELETE /api/security/lockouts/{id}`, `POST /api/users/{id}/totp/reset`, `GET /api/logs/verify`, `GET /api/system/config/export`, `POST /api/system/config/restore`, `GET /api/cameras/uptime`, `GET /api/cameras/{id}/connection-history`, `POST /api/cameras/bulk`, `GET|POST /api/camera-templates`, `DELETE /api/camera-templates/{id}`, `GET /api/cameras/{id}/device`, `PUT /api/cameras/{id}/device/clock`, `POST /api/cameras/{id}/device/reboot`, `POST /api/cameras/test-source`
+- **Telemetry & Integrations (`src/telemetry.rs`)**: `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /api/notifications/deliveries`, `POST /api/notifications/deliveries/{id}/retry`, `GET /api/notifications/signing-secret`, `GET|PUT /api/integrations/mqtt`, `POST /api/integrations/mqtt/test`, `GET|POST /api/schedules/holidays`, `DELETE /api/schedules/holidays/{id}`, `GET|POST /api/maintenance-windows`, `DELETE /api/maintenance-windows/{id}`, `GET /api/openapi.json`
 
 ## Endpoints
 
@@ -149,6 +158,12 @@ src/
   cases.rs        incident cases, auto-locking, hash-chained audit trail, manifest export
   timeline_ops.rs calendar, 24h multi-cam timeline, cached storyboards, cross-segment trim
   integrations.rs webhook presets, detections, 16x9 heatmap, multi-site proxy, WHEP fallback
+  live_ops.rs     shared live hub, instant replay, SSE event bus, alarm triage, workspaces, guard tours
+  storage_ops.rs  volume marker probe, pools, retention planner, orphan reclaim, gaps, policies, repair
+  forensics.rs    review queue, event frames, hold checks, STORE ZIP bundle, redaction, density heatmap
+  watchlists.rs   event_objects, signed snapshots, plate watchlists, geometry/tripwire/cosine, occupancy
+  security_ops.rs scoped API keys, trusted proxies, IP rules, lockouts, log chain, config export/restore, fleet/ONVIF
+  telemetry.rs    /healthz, /readyz, /metrics, webhook retry queue, MQTT 3.1.1, holidays, maintenance windows, OpenAPI 3.1
   api.rs          axum router, handlers, RBAC checks, embedded SPA assets
 web/              embedded SPA + PWA assets (include_str!)
 ```

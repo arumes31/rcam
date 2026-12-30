@@ -482,15 +482,17 @@ pub fn scheduled_mode_change(modes: &[Mode], local: &DateTime<Local>) -> Option<
 }
 
 fn apply_mode_change(conn: &Connection, change: Option<Option<i64>>) -> anyhow::Result<()> {
-    match change {
-        None => {}
-        Some(Some(id)) => {
+    let Some(target) = change else {
+        return Ok(());
+    };
+    match target {
+        Some(id) => {
             if activate_mode(conn, id)? {
                 let name = get_mode(conn, id)?.map(|m| m.name).unwrap_or_default();
                 log_op(conn, "system", "mode_auto_activate", Some(&name));
             }
         }
-        Some(None) => {
+        None => {
             if let Some(active) = get_active_mode(conn)? {
                 conn.execute("UPDATE modes SET active = 0 WHERE active = 1", [])?;
                 log_op(conn, "system", "mode_auto_clear", Some(&active.name));
@@ -874,6 +876,7 @@ async fn evaluate_geofence(
     Extension(user): Extension<AuthUser>,
     Json(body): Json<EvalBody>,
 ) -> R<Json<Value>> {
+    require_cap(&user, user.role.can_manage_cameras(), "geofence evaluation")?;
     if !(-90.0..=90.0).contains(&body.lat) || !(-180.0..=180.0).contains(&body.lon) {
         return Err(bad("lat must be -90..=90 and lon -180..=180"));
     }
@@ -1339,6 +1342,15 @@ async fn migrate_camera(
     let (cam, site) = {
         let conn = app.db.lock().unwrap();
         require_camera_access(&conn, &user, &id)?;
+        let rec_ids: Vec<i64> = conn
+            .prepare("SELECT id FROM recordings WHERE camera_id = ?1")?
+            .query_map(params![&id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for rid in rec_ids {
+            if !crate::forensics::is_recording_held(&conn, rid)?.is_empty() {
+                return Err(bad("camera has recordings held by a case"));
+            }
+        }
         let cam = db::get_camera(&conn, &id)?
             .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
         let site = get_site_db(&conn, body.site_id)?
@@ -1387,6 +1399,7 @@ async fn migrate_camera(
         );
     }
     app.recorder.stop(&id);
+    crate::live_ops::hub().drop_camera(&id);
     Ok(Json(json!({
         "migrated": true,
         "site_id": site.id,
@@ -1881,13 +1894,59 @@ fn dump_table(conn: &Connection, sql: &str) -> anyhow::Result<Vec<Value>> {
 /// Portable configuration snapshot for remote backups. Credentials, tokens and
 /// password hashes are deliberately left out.
 pub fn config_snapshot(conn: &Connection) -> anyhow::Result<Value> {
-    // Camera webhook tokens are credentials too; drop them from the snapshot.
     let cameras: Vec<Value> = db::list_cameras(conn)?
         .iter()
         .map(|c| {
             let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
             if let Some(obj) = v.as_object_mut() {
                 obj.remove("event_token");
+                if let Some(u) = obj.get("rtsp_url").and_then(Value::as_str) {
+                    obj.insert("rtsp_url".into(), json!(crate::security_ops::redact_url(u)));
+                }
+                if let Some(u) = obj.get("substream_url").and_then(Value::as_str) {
+                    obj.insert(
+                        "substream_url".into(),
+                        json!(crate::security_ops::redact_url(u)),
+                    );
+                }
+                if let Some(ac) = obj
+                    .get_mut("analytics_config")
+                    .and_then(Value::as_object_mut)
+                {
+                    let redacted = crate::security_ops::redact_json(&Value::Object(ac.clone()));
+                    obj.insert("analytics_config".into(), redacted);
+                }
+            }
+            v
+        })
+        .collect();
+    let io_channels: Vec<Value> = dump_table(conn, "SELECT * FROM io_channels")?
+        .into_iter()
+        .map(|mut v| {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("token");
+                if let Some(u) = obj.get("url").and_then(Value::as_str) {
+                    obj.insert("url".into(), json!(crate::security_ops::redact_url(u)));
+                }
+            }
+            v
+        })
+        .collect();
+    let action_rules: Vec<Value> = dump_table(conn, "SELECT * FROM action_rules")?
+        .into_iter()
+        .map(|mut v| {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("webhook_token");
+                if let Some(raw) = obj
+                    .get("actions_json")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                {
+                    obj.insert(
+                        "actions_json".into(),
+                        json!(crate::security_ops::redact_json(&raw).to_string()),
+                    );
+                }
             }
             v
         })
@@ -1900,12 +1959,14 @@ pub fn config_snapshot(conn: &Connection) -> anyhow::Result<Value> {
         "camera_groups": dump_table(conn, "SELECT * FROM camera_groups")?,
         "privacy_masks": dump_table(conn, "SELECT * FROM privacy_masks")?,
         "layouts": dump_table(conn, "SELECT * FROM layouts")?,
-        "io_channels": dump_table(conn, "SELECT * FROM io_channels")?,
-        "action_rules": dump_table(conn, "SELECT * FROM action_rules")?,
+        "io_channels": io_channels,
+        "action_rules": action_rules,
         "modes": dump_table(conn, "SELECT * FROM modes")?,
         "geofences": dump_table(conn, "SELECT * FROM geofences")?,
         "analytics_zones": dump_table(conn, "SELECT * FROM analytics_zones")?,
         "face_profiles": dump_table(conn, "SELECT * FROM face_profiles")?,
+        "plate_watchlist": dump_table(conn, "SELECT * FROM plate_watchlist")?,
+        "occupancy_areas": dump_table(conn, "SELECT * FROM occupancy_areas")?,
         "ptz_presets": dump_table(conn, "SELECT * FROM ptz_presets")?,
         "ptz_patrols": dump_table(conn, "SELECT * FROM ptz_patrols")?,
         "map_sites": dump_table(conn, "SELECT * FROM map_sites")?,
@@ -2674,10 +2735,30 @@ async fn run_archive(app: &AppState, rule_id: i64, actor: &str) -> R<ArchiveRepo
                     db::set_recording_archived(&conn, rec.id, true)?;
                 }
                 archived += 1;
-                if rule.delete_local && !rec.locked {
+                if rule.delete_local && !rec.locked && crate::storage_ops::volume_online_cached() {
+                    let keep = {
+                        let conn = app.db.lock().unwrap();
+                        !crate::forensics::is_recording_held(&conn, rec.id)
+                            .unwrap_or_default()
+                            .is_empty()
+                            || crate::forensics::protection_hash(&conn, rec.id)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                    };
+                    if keep {
+                        continue;
+                    }
                     let removed = std::fs::remove_file(&path).is_ok();
                     if removed {
                         let conn = app.db.lock().unwrap();
+                        crate::forensics::remove_frames_for_recording_window(
+                            &conn,
+                            &app.cfg.data_dir,
+                            &rec.camera_id,
+                            &rec.started_at,
+                            app.cfg.segment_seconds,
+                        );
                         db::delete_recordings_by_id(&conn, &[rec.id])?;
                         deleted += 1;
                     }

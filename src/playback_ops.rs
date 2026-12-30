@@ -296,6 +296,19 @@ pub fn watermark_burn_filter(camera_name: &str, text: &str) -> String {
     watermark_filter(camera_name, text)
 }
 
+pub(crate) fn collect_protection(
+    conn: &Connection,
+    recording_ids: &[i64],
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let mut out = Vec::new();
+    for &id in recording_ids {
+        if let Some(hash) = protection_hash(conn, id)? {
+            out.push((id, hash));
+        }
+    }
+    Ok(out)
+}
+
 async fn download_recording(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -308,31 +321,18 @@ async fn download_recording(
         let rec = db::get_recording(&conn, id)?
             .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
         require_camera_priv(&conn, &user, &rec.camera_id, auth::PRIV_PLAYBACK)?;
+        let protected = collect_protection(&conn, &[id])?;
         let cam_name = db::get_camera(&conn, &rec.camera_id)?
             .map(|c| c.name)
             .unwrap_or_else(|| rec.camera_id.clone());
-        let protected = protection_hash(&conn, id)?;
         (rec, cam_name, protected)
     };
-    if let Some(hash) = protected {
-        let supplied = q
-            .password
-            .as_deref()
-            .or_else(|| {
-                headers
-                    .get("x-download-password")
-                    .and_then(|v| v.to_str().ok())
-            })
-            .unwrap_or("");
-        if supplied.is_empty() {
-            return Err(ApiError::Forbidden(
-                "recording is password protected; supply password".into(),
-            ));
-        }
-        if !auth::verify_password(supplied, &hash) {
-            return Err(ApiError::Forbidden("incorrect download password".into()));
-        }
-    }
+    let supplied = q.password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied).await?;
     let path = recording_file(&app, &rec.path)
         .ok_or_else(|| ApiError::NotFound("recording file not found".into()))?;
     if !path.exists() {
@@ -426,6 +426,8 @@ struct NewShareLink {
     #[serde(default)]
     password: Option<String>,
     #[serde(default)]
+    download_password: Option<String>,
+    #[serde(default)]
     expires_in_hours: Option<i64>,
     #[serde(default)]
     max_views: Option<i64>,
@@ -499,6 +501,7 @@ pub fn share_status(link: &ShareLink, now: DateTime<Utc>) -> Result<(), &'static
 async fn create_share(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
     Json(req): Json<NewShareLink>,
 ) -> R<(StatusCode, Json<ShareLink>)> {
     require_cap(&user, user.role.can_manage_cameras(), "recordings")?;
@@ -528,10 +531,21 @@ async fn create_share(
     if !(0..=1_000_000).contains(&max_views) {
         return Err(bad("max_views must be 0..=1000000"));
     }
+    let (rec, protected) = {
+        let conn = app.db.lock().unwrap();
+        let rec = db::get_recording(&conn, req.recording_id)?
+            .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
+        require_camera_priv(&conn, &user, &rec.camera_id, auth::PRIV_PLAYBACK)?;
+        let protected = collect_protection(&conn, &[rec.id])?;
+        (rec, protected)
+    };
+    let supplied_pw = req.download_password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied_pw).await?;
     let conn = app.db.lock().unwrap();
-    let rec = db::get_recording(&conn, req.recording_id)?
-        .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
-    require_camera_priv(&conn, &user, &rec.camera_id, auth::PRIV_PLAYBACK)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     conn.execute(
         "INSERT INTO share_links (token, recording_id, camera_id, password_hash, expires_at, max_views, views, revoked, created_by, created_at)
@@ -666,11 +680,15 @@ struct ShareQuery {
 #[derive(Debug, Deserialize)]
 struct MergeReq {
     recording_ids: Vec<i64>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TranscodeReq {
     recording_id: i64,
+    #[serde(default)]
+    password: Option<String>,
     #[serde(default)]
     format: Option<String>,
     #[serde(default)]
@@ -897,6 +915,9 @@ pub fn sync_all(app: &AppState) -> anyhow::Result<(usize, usize)> {
         let conn = app.db.lock().unwrap();
         indexed += scan_camera_recordings(&dir, &cam.id, &conn, 0)?;
     }
+    if !crate::storage_ops::is_volume_online(app) {
+        return Ok((indexed, 0));
+    }
     let conn = app.db.lock().unwrap();
     let recs = db::all_recordings(&conn)?;
     let mut prune_ids = Vec::new();
@@ -987,6 +1008,7 @@ async fn share_media_inner(
 async fn start_merge(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
     Json(req): Json<MergeReq>,
 ) -> R<(StatusCode, Json<serde_json::Value>)> {
     require_cap(&user, user.role.can_manage_cameras(), "recordings")?;
@@ -994,7 +1016,7 @@ async fn start_merge(
         return Err(bad("merge needs 2..=50 recordings"));
     }
     let mut recs: Vec<Recording> = Vec::new();
-    {
+    let protected = {
         let conn = app.db.lock().unwrap();
         let mut seen = std::collections::HashSet::new();
         for id in &req.recording_ids {
@@ -1006,7 +1028,14 @@ async fn start_merge(
             require_camera_priv(&conn, &user, &rec.camera_id, auth::PRIV_PLAYBACK)?;
             recs.push(rec);
         }
-    }
+        collect_protection(&conn, &req.recording_ids)?
+    };
+    let supplied_pw = req.password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied_pw).await?;
     recs.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
     let cam_id = recs[0].camera_id.clone();
     let out_dir = app.cfg.camera_dir(&cam_id);
@@ -1104,6 +1133,7 @@ async fn start_merge(
 async fn transcode_recording(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
     Json(req): Json<TranscodeReq>,
 ) -> R<(StatusCode, Json<serde_json::Value>)> {
     require_cap(&user, user.role.can_manage_cameras(), "recordings")?;
@@ -1114,13 +1144,20 @@ async fn transcode_recording(
         req.scale_height,
     )
     .map_err(bad)?;
-    let rec = {
+    let (rec, protected) = {
         let conn = app.db.lock().unwrap();
         let rec = db::get_recording(&conn, req.recording_id)?
             .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
         require_camera_priv(&conn, &user, &rec.camera_id, auth::PRIV_PLAYBACK)?;
-        rec
+        let protected = collect_protection(&conn, &[rec.id])?;
+        (rec, protected)
     };
+    let supplied_pw = req.password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied_pw).await?;
     let input = recording_file(&app, &rec.path)
         .ok_or_else(|| ApiError::NotFound("recording file not found".into()))?;
     if !input.exists() {

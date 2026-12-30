@@ -510,6 +510,8 @@ pub struct Detection {
     pub object_id: Option<String>,
     #[serde(default)]
     pub attributes: Option<Value>,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -520,24 +522,30 @@ pub struct DetectorResponse {
     pub counts: HashMap<String, i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticsEvent {
     pub kind: String,
     pub detail: String,
+    pub meta: crate::watchlists::DetectionMeta,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnalysisOutcome {
     pub events: Vec<AnalyticsEvent>,
     pub counts: BTreeMap<String, i64>,
+    pub occupancy_deltas: Vec<(String, i64)>,
 }
 
 #[derive(Debug, Default)]
 pub struct ZoneState {
     occupied: HashMap<i64, bool>,
     crowd: HashMap<i64, bool>,
+    last_points: HashMap<(i64, String), (f64, f64, Instant)>,
 }
 
+type FaceProfileVec = (i64, String, Vec<f32>);
+
+#[cfg(test)]
 pub fn zone_contains(zone: &AnalyticsZone, px: f64, py: f64) -> bool {
     px >= zone.x && px <= zone.x + zone.w && py >= zone.y && py <= zone.y + zone.h
 }
@@ -565,6 +573,7 @@ fn format_value(v: &Value) -> String {
 ///   (default 3), only on the rising edge;
 /// - vacancy zones fire when a previously occupied zone becomes empty;
 /// - `profiles` (face profile names) annotate matching `face` detections.
+#[cfg(test)]
 pub fn interpret_detections(
     zones: &[AnalyticsZone],
     dets: &[Detection],
@@ -572,11 +581,39 @@ pub fn interpret_detections(
     profiles: &[String],
     state: &mut ZoneState,
 ) -> AnalysisOutcome {
+    let empty_profiles: Vec<FaceProfileVec> = profiles
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i as i64 + 1, n.clone(), Vec::new()))
+        .collect();
+    interpret_with_config(
+        zones,
+        dets,
+        provided_counts,
+        &empty_profiles,
+        &Value::Null,
+        state,
+    )
+}
+
+pub fn interpret_with_config(
+    zones: &[AnalyticsZone],
+    dets: &[Detection],
+    provided_counts: &HashMap<String, i64>,
+    profiles: &[FaceProfileVec],
+    size_filter: &Value,
+    state: &mut ZoneState,
+) -> AnalysisOutcome {
     let mut out = AnalysisOutcome::default();
     let mut derived_counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut persons_in_zone: HashMap<i64, i64> = HashMap::new();
 
     for d in dets {
+        if let Some(bbox) = d.bbox
+            && !crate::watchlists::bbox_passes_size_filter(bbox, size_filter)
+        {
+            continue;
+        }
         let raw_label = d.label.trim();
         let (base_kind, original) = normalize_event_kind(raw_label);
         let mut event_kind = base_kind.to_string();
@@ -586,13 +623,74 @@ pub fn interpret_detections(
             zones
                 .iter()
                 .find(|z| z.name.eq_ignore_ascii_case(zname) || z.kind.eq_ignore_ascii_case(zname))
+                .filter(|z| crate::watchlists::class_allowed(&z.params, raw_label))
         } else if let Some((px, py)) = center {
-            zones
-                .iter()
-                .find(|z| z.kind != "count" && zone_contains(z, px, py))
+            zones.iter().find(|z| {
+                z.kind != "count"
+                    && z.kind != "line"
+                    && crate::watchlists::zone_matches_point(z.x, z.y, z.w, z.h, &z.params, px, py)
+                    && crate::watchlists::class_allowed(&z.params, raw_label)
+            })
         } else {
             None
         };
+        let now_inst = Instant::now();
+        if state.last_points.len() > 1000 {
+            state
+                .last_points
+                .retain(|_, (_, _, t)| now_inst.duration_since(*t) < Duration::from_secs(60));
+            if state.last_points.len() > 1000 {
+                state.last_points.clear();
+            }
+        }
+        if let Some((px, py)) = center
+            && let Some(obj_key) = d
+                .object_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            for z in zones.iter().filter(|z| z.kind == "line") {
+                if !crate::watchlists::class_allowed(&z.params, raw_label) {
+                    continue;
+                }
+                let parse_pt = |key: &str| {
+                    z.params
+                        .get(key)
+                        .and_then(|v| <[f64; 2]>::deserialize(v).ok())
+                        .map(|[x, y]| (x, y))
+                };
+                let start = parse_pt("start").unwrap_or((z.x, z.y));
+                let end = parse_pt("end").unwrap_or((z.x + z.w, z.y + z.h));
+                let dir = z
+                    .params
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("both");
+                if let Some((prev_x, prev_y, prev_t)) = state
+                    .last_points
+                    .insert((z.id, obj_key.to_string()), (px, py, now_inst))
+                    && now_inst.duration_since(prev_t) < Duration::from_secs(60)
+                    && crate::watchlists::tripwire_crossed(
+                        (prev_x, prev_y),
+                        (px, py),
+                        start,
+                        end,
+                        dir,
+                    )
+                {
+                    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+                        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+                    };
+                    let delta = if cross(start, end, (px, py)) >= 0.0 {
+                        1
+                    } else {
+                        -1
+                    };
+                    out.occupancy_deltas.push((z.name.clone(), delta));
+                }
+            }
+        }
         if let Some(z) = matched_zone
             && matches!(base_kind, "person" | "vehicle")
             && matches!(z.kind.as_str(), "intrusion" | "loitering")
@@ -607,10 +705,14 @@ pub fn interpret_detections(
                     *persons_in_zone.entry(z.id).or_insert(0) += 1;
                 }
             } else if let Some((px, py)) = center {
-                for z in zones
-                    .iter()
-                    .filter(|z| z.kind != "count" && zone_contains(z, px, py))
-                {
+                for z in zones.iter().filter(|z| {
+                    z.kind != "count"
+                        && z.kind != "line"
+                        && crate::watchlists::zone_matches_point(
+                            z.x, z.y, z.w, z.h, &z.params, px, py,
+                        )
+                        && crate::watchlists::class_allowed(&z.params, raw_label)
+                }) {
                     *persons_in_zone.entry(z.id).or_insert(0) += 1;
                 }
             }
@@ -644,13 +746,41 @@ pub fn interpret_detections(
         if let Some(c) = d.confidence.filter(|c| c.is_finite()) {
             parts.push(format!("confidence={c:.2}"));
         }
-        if let Some(p) = d.plate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            parts.push(format!("plate={p}"));
+        let plate_raw = d
+            .plate
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if !plate_raw.is_empty() {
+            parts.push(format!("plate={plate_raw}"));
         }
+        let mut matched_profile: Option<(i64, String)> = None;
         if let Some(f) = d.face.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             parts.push(format!("face={f}"));
-            if let Some(profile) = profiles.iter().find(|p| p.eq_ignore_ascii_case(f)) {
-                parts.push(format!("profile={profile}"));
+            if let Some((pid, pname, _)) =
+                profiles.iter().find(|(_, p, _)| p.eq_ignore_ascii_case(f))
+            {
+                parts.push(format!("profile={pname}"));
+                matched_profile = Some((*pid, pname.clone()));
+            }
+        }
+        if matched_profile.is_none()
+            && let Some(emb) = d.embedding.as_deref().filter(|e| !e.is_empty())
+        {
+            let mut best: Option<(f32, i64, String)> = None;
+            for (pid, pname, pvec) in profiles {
+                if let Some(sim) = crate::watchlists::cosine_similarity(emb, pvec)
+                    && sim >= 0.72
+                    && best.as_ref().is_none_or(|(b, _, _)| sim > *b)
+                {
+                    best = Some((sim, *pid, pname.clone()));
+                }
+            }
+            if let Some((sim, pid, pname)) = best {
+                parts.push(format!("profile={pname}"));
+                parts.push(format!("face_sim={sim:.2}"));
+                matched_profile = Some((pid, pname));
             }
         }
         if let Some(id) = d
@@ -661,22 +791,22 @@ pub fn interpret_detections(
         {
             parts.push(format!("object_id={id}"));
         }
-        if let Some(attrs) = &d.attributes {
-            match attrs {
-                Value::Object(map) => {
-                    for (k, v) in map.iter().take(8) {
-                        let sv = format_value(v);
-                        if !sv.is_empty() {
-                            parts.push(format!("{k}={sv}"));
-                        }
+        let attrs_json = match &d.attributes {
+            Some(Value::Object(map)) => {
+                for (k, v) in map.iter().take(8) {
+                    let sv = format_value(v);
+                    if !sv.is_empty() {
+                        parts.push(format!("{k}={sv}"));
                     }
                 }
-                Value::String(s) if !s.trim().is_empty() => {
-                    parts.push(format!("attributes={}", s.trim()))
-                }
-                _ => {}
+                serde_json::to_string(map).unwrap_or_else(|_| "{}".into())
             }
-        }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                parts.push(format!("attributes={}", s.trim()));
+                "{}".into()
+            }
+            _ => "{}".into(),
+        };
         let detail: String = parts.join(" ").chars().take(500).collect();
         if is_counting_kind(&event_kind) {
             *derived_counts.entry(event_kind.clone()).or_insert(0) += 1;
@@ -691,6 +821,24 @@ pub fn interpret_detections(
         out.events.push(AnalyticsEvent {
             kind: event_kind,
             detail,
+            meta: crate::watchlists::DetectionMeta {
+                captured_ms: Utc::now().timestamp_millis(),
+                label: raw_label.to_string(),
+                confidence: d.confidence.filter(|c| c.is_finite()),
+                bbox: d.bbox,
+                zone_id: matched_zone.map(|z| z.id),
+                object_id: d.object_id.clone().unwrap_or_default(),
+                plate: crate::watchlists::normalize_plate(plate_raw),
+                plate_raw: plate_raw.to_string(),
+                face: matched_profile
+                    .as_ref()
+                    .map(|(_, n)| n.clone())
+                    .or_else(|| d.face.clone())
+                    .unwrap_or_default(),
+                face_profile_id: matched_profile.map(|(id, _)| id),
+                attributes_json: attrs_json,
+                snapshot: String::new(),
+            },
         });
     }
 
@@ -711,6 +859,12 @@ pub fn interpret_detections(
                     out.events.push(AnalyticsEvent {
                         kind: "crowd".into(),
                         detail: format!("zone={} count={people} threshold={threshold}", z.name),
+                        meta: crate::watchlists::DetectionMeta {
+                            captured_ms: Utc::now().timestamp_millis(),
+                            label: "crowd".into(),
+                            zone_id: Some(z.id),
+                            ..Default::default()
+                        },
                     });
                 }
                 state.crowd.insert(z.id, now);
@@ -725,6 +879,12 @@ pub fn interpret_detections(
                     out.events.push(AnalyticsEvent {
                         kind: "vacancy".into(),
                         detail: format!("zone={} empty", z.name),
+                        meta: crate::watchlists::DetectionMeta {
+                            captured_ms: Utc::now().timestamp_millis(),
+                            label: "vacancy".into(),
+                            zone_id: Some(z.id),
+                            ..Default::default()
+                        },
                     });
                     *derived_counts.entry("vacancy".into()).or_insert(0) += 1;
                 }
@@ -746,9 +906,6 @@ pub fn interpret_detections(
     }
     for (kind, n) in derived_counts {
         out.counts.entry(kind).or_insert(n);
-    }
-    if out.events.is_empty() && out.counts.is_empty() {
-        // still valid empty analysis
     }
     out
 }
@@ -809,11 +966,22 @@ pub fn spawn_worker(app: Arc<AppState>) {
                 }
                 last_capture.insert(cam.id.clone(), now);
 
+                let vf = {
+                    let conn = app.db.lock().unwrap();
+                    let masks =
+                        crate::cam_ops::masks_for_camera(&conn, &cam.id).unwrap_or_default();
+                    let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &cam.id, 5);
+                    let rot = crate::hardware_ops::hardware_config_for(&conn, &cam.id).rotation_deg;
+                    crate::api::append_rotation_vf(
+                        crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active),
+                        rot,
+                    )
+                };
                 let frame = match media::capture_snapshot_filtered(
                     &app.cfg.ffmpeg_path,
                     &cam.rtsp_url,
                     &cam.transport,
-                    None,
+                    vf.as_deref(),
                 )
                 .await
                 {
@@ -824,14 +992,20 @@ pub fn spawn_worker(app: Arc<AppState>) {
                         continue;
                     }
                 };
-                let (zones, profiles): (Vec<AnalyticsZone>, Vec<String>) = {
+                let (zones, profiles): (Vec<AnalyticsZone>, Vec<FaceProfileVec>) = {
                     let conn = app.db.lock().unwrap();
                     let zones = list_zones(&conn, &cam.id).unwrap_or_default();
                     let profiles = conn
-                        .prepare("SELECT name FROM face_profiles")
+                        .prepare("SELECT id, name, embedding FROM face_profiles")
                         .and_then(|mut s| {
-                            s.query_map([], |r| r.get::<_, String>(0))?
-                                .collect::<rusqlite::Result<Vec<_>>>()
+                            s.query_map([], |r| {
+                                let id: i64 = r.get(0)?;
+                                let name: String = r.get(1)?;
+                                let raw: String = r.get(2)?;
+                                let vec: Vec<f32> = serde_json::from_str(&raw).unwrap_or_default();
+                                Ok((id, name, vec))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()
                         })
                         .unwrap_or_default();
                     (zones, profiles)
@@ -869,30 +1043,96 @@ pub fn spawn_worker(app: Arc<AppState>) {
                         continue;
                     }
                 };
+                let size_filter = cam
+                    .analytics_config
+                    .get("size_filter")
+                    .unwrap_or(&Value::Null);
                 let outcome = {
                     let st = zone_state.entry(cam.id.clone()).or_default();
-                    interpret_detections(&zones, &parsed.detections, &parsed.counts, &profiles, st)
+                    interpret_with_config(
+                        &zones,
+                        &parsed.detections,
+                        &parsed.counts,
+                        &profiles,
+                        size_filter,
+                        st,
+                    )
+                };
+                let now_emit = Instant::now();
+                let max_keep = Duration::from_secs(cooldown.max(60));
+                if last_emit.len() > 4096 {
+                    last_emit.retain(|_, t| now_emit.duration_since(*t) < max_keep);
+                    if last_emit.len() > 4096 {
+                        last_emit.clear();
+                    }
+                }
+                let mut to_emit = Vec::new();
+                for ev in outcome.events {
+                    let extra_key = if !ev.meta.plate.is_empty() {
+                        ev.meta.plate.as_str()
+                    } else if !ev.meta.face.is_empty() {
+                        ev.meta.face.as_str()
+                    } else {
+                        ""
+                    };
+                    let emit_key = format!("{}|{}|{}", cam.id, ev.kind, extra_key);
+                    let allowed = last_emit.get(&emit_key).is_none_or(|t| {
+                        now_emit.duration_since(*t) >= Duration::from_secs(cooldown)
+                    });
+                    if !allowed {
+                        continue;
+                    }
+                    last_emit.insert(emit_key, now_emit);
+                    to_emit.push(ev);
+                }
+                let snapshot_rel = if to_emit.is_empty() {
+                    String::new()
+                } else {
+                    media::write_snapshot(&app.cfg.data_dir, &cam.id, &frame)
+                        .await
+                        .unwrap_or_default()
                 };
                 {
                     let conn = app.db.lock().unwrap();
                     for (kind, n) in &outcome.counts {
                         let _ = db::insert_analytics_count(&conn, &cam.id, kind, *n);
                     }
-                }
-                for ev in outcome.events {
-                    let emit_key = format!("{}|{}", cam.id, ev.kind);
-                    let now = Instant::now();
-                    let allowed = last_emit
-                        .get(&emit_key)
-                        .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(cooldown));
-                    if !allowed {
-                        continue;
+                    let now_ts = db::now();
+                    for (zone_name, delta) in &outcome.occupancy_deltas {
+                        let updated = if !zone_name.trim().is_empty() {
+                            conn.execute(
+                                "UPDATE occupancy_areas SET current_count = MAX(0, current_count + ?2), updated_at = ?3
+                                 WHERE camera_id = ?1 AND LOWER(area_name) = LOWER(?4)",
+                                params![cam.id, delta, now_ts, zone_name],
+                            )
+                            .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if updated == 0 {
+                            let area_count: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM occupancy_areas WHERE camera_id = ?1",
+                                    params![cam.id],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            if area_count == 1 {
+                                let _ = conn.execute(
+                                    "UPDATE occupancy_areas SET current_count = MAX(0, current_count + ?2), updated_at = ?3 WHERE camera_id = ?1",
+                                    params![cam.id, delta, now_ts],
+                                );
+                            }
+                        }
                     }
-                    last_emit.insert(emit_key, now);
+                }
+                for mut ev in to_emit {
+                    ev.meta.snapshot = snapshot_rel.clone();
                     app.automation.send(crate::automation::Trigger::Event {
                         camera_id: cam.id.clone(),
                         kind: ev.kind,
                         detail: ev.detail,
+                        meta: Some(Box::new(ev.meta)),
                     });
                 }
             }

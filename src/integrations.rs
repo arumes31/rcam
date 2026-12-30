@@ -31,7 +31,7 @@ const LIVE_MAX: Duration = Duration::from_secs(24 * 3600);
 pub const WEBHOOK_PRESETS: &[&str] = &["generic", "slack", "teams", "discord", "home_assistant"];
 
 pub fn valid_webhook_preset(preset: &str) -> bool {
-    WEBHOOK_PRESETS.contains(&preset)
+    WEBHOOK_PRESETS.contains(&preset) || crate::telemetry::EXTRA_WEBHOOK_PRESETS.contains(&preset)
 }
 
 /// First non-empty string among `keys`.
@@ -45,6 +45,9 @@ fn field<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a str> {
 /// Shape an alert payload for the receiving service. Unknown presets behave
 /// like `generic`.
 pub fn format_webhook_payload(preset: &str, payload: &Value) -> Value {
+    if let Some(extra) = crate::telemetry::format_extra_webhook_preset(preset, payload) {
+        return extra;
+    }
     let camera = field(payload, &["camera_name", "camera", "camera_id"]).unwrap_or("unknown");
     let kind = field(payload, &["kind", "event"]).unwrap_or("event");
     let detail = field(payload, &["detail", "message"]).unwrap_or("");
@@ -117,6 +120,9 @@ pub const ALL_DETECTION_KINDS: &[&str] = &[
     "pet",
     "package",
     "plate",
+    "plate_block",
+    "plate_vip",
+    "plate_allow",
     "face",
     "intrusion",
     "loitering",
@@ -379,6 +385,58 @@ struct DetectionQuery {
     limit: Option<i64>,
 }
 
+struct EventObjectRow {
+    label: String,
+    confidence: Option<f64>,
+    bbox: Option<[f64; 4]>,
+    plate: String,
+    snapshot: String,
+    verdict: String,
+}
+
+fn load_event_objects(conn: &Connection, event_ids: &[i64]) -> HashMap<i64, EventObjectRow> {
+    let mut out = HashMap::new();
+    for chunk in event_ids.chunks(400) {
+        let sql = format!(
+            "SELECT event_id, label, confidence, x, y, w, h, plate, snapshot, verdict
+             FROM event_objects WHERE event_id IN ({})",
+            placeholders(chunk.len())
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let vals: Vec<rusqlite::types::Value> = chunk.iter().map(|id| (*id).into()).collect();
+        let Ok(rows) = stmt.query_map(params_from_iter(vals), |r| {
+            let bbox = match (
+                r.get::<_, Option<f64>>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some([x, y, w, h]),
+                _ => None,
+            };
+            Ok((
+                r.get::<_, i64>(0)?,
+                EventObjectRow {
+                    label: r.get(1)?,
+                    confidence: r.get(2)?,
+                    bbox,
+                    plate: r.get(7)?,
+                    snapshot: r.get(8)?,
+                    verdict: r.get(9)?,
+                },
+            ))
+        }) else {
+            continue;
+        };
+        for (id, row) in rows.flatten() {
+            out.insert(id, row);
+        }
+    }
+    out
+}
+
 async fn list_detections(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -406,10 +464,42 @@ async fn list_detections(
         None,
         q.limit.unwrap_or(100).clamp(1, 1000),
     )?;
+    let ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+    let objs = load_event_objects(&conn, &ids);
     Ok(Json(
         events
             .iter()
-            .map(|e| detection_json(e, &cameras[&e.camera_id]))
+            .map(|e| {
+                let mut v = detection_json(e, &cameras[&e.camera_id]);
+                if let Some(obj) = objs.get(&e.id)
+                    && let Some(map) = v.as_object_mut()
+                {
+                    if !obj.label.is_empty() {
+                        map.insert("label".into(), json!(obj.label));
+                    }
+                    if let Some(c) = obj.confidence {
+                        map.insert("confidence".into(), json!(c));
+                    }
+                    if let Some(b) = obj.bbox {
+                        map.insert("bbox".into(), json!(b));
+                    }
+                    if !obj.plate.is_empty() {
+                        map.insert("plate".into(), json!(obj.plate));
+                    }
+                    map.insert("verdict".into(), json!(obj.verdict));
+                    if !obj.snapshot.is_empty() {
+                        let url = crate::watchlists::signed_snapshot_url(
+                            &app,
+                            &conn,
+                            &user,
+                            &e.camera_id,
+                            &obj.snapshot,
+                        );
+                        map.insert("snapshot_url".into(), json!(url));
+                    }
+                }
+                v
+            })
             .collect(),
     ))
 }
@@ -426,7 +516,7 @@ async fn heatmap(
     Query(q): Query<RangeQuery>,
 ) -> R<Json<Value>> {
     let days = q.days.unwrap_or(7).clamp(1, 366);
-    let (events, zones) = {
+    let (events, zones, objs) = {
         let conn = app.db.lock().unwrap();
         let cameras = visible_cameras(&conn, &user, q.camera_id.as_deref())?;
         // shortcut: only the newest 50k events count; aggregate in SQL if a
@@ -439,6 +529,8 @@ async fn heatmap(
             Some(since(days)),
             HEATMAP_MAX_EVENTS,
         )?;
+        let ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+        let objs = load_event_objects(&conn, &ids);
         let mut zones: HashMap<String, Vec<ZoneCenter>> = HashMap::new();
         let mut stmt = conn.prepare(
             "SELECT camera_id, name, x + w / 2, y + h / 2 FROM analytics_zones ORDER BY id",
@@ -457,11 +549,19 @@ async fn heatmap(
             let (camera_id, zone) = row?;
             zones.entry(camera_id).or_default().push(zone);
         }
-        (events, zones)
+        (events, zones, objs)
     };
     let located: Vec<((f64, f64), bool)> = events
         .iter()
         .filter_map(|e| {
+            if let Some(obj) = objs.get(&e.id)
+                && let Some([x, y, w, h]) = obj.bbox
+            {
+                let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+                if (0.0..=1.0).contains(&cx) && (0.0..=1.0).contains(&cy) {
+                    return Some(((cx, cy), false));
+                }
+            }
             event_point(
                 e,
                 zones

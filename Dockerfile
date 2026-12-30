@@ -19,4 +19,5 @@ COPY --from=build /src/target/release/rcam /usr/local/bin/rcam
 WORKDIR /
 VOLUME /data
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD ["/usr/local/bin/rcam","healthcheck"]
 ENTRYPOINT ["/usr/local/bin/rcam"]

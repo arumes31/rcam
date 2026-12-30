@@ -498,6 +498,8 @@ async fn timeline(
 struct StoryboardQuery {
     #[serde(default)]
     meta: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 pub(crate) fn remove_storyboard(data_dir: &std::path::Path, recording_id: i64) {
@@ -511,18 +513,26 @@ pub(crate) fn remove_storyboard(data_dir: &std::path::Path, recording_id: i64) {
 async fn storyboard(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
     Query(q): Query<StoryboardQuery>,
 ) -> R<Response> {
-    let (rec, clip_s) = {
+    let (rec, clip_s, protected) = {
         let conn = app.db.lock().unwrap();
         let rec = db::get_recording(&conn, id)?
             .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
         require_camera_priv(&conn, &user, &rec.camera_id, PRIV_PLAYBACK)?;
+        let protected = crate::playback_ops::collect_protection(&conn, &[id])?;
         let cam = db::get_camera(&conn, &rec.camera_id)?
             .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
-        (rec, clip_seconds(&app, &cam))
+        (rec, clip_seconds(&app, &cam), protected)
     };
+    let supplied_pw = q.password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied_pw).await?;
     let missing = || ApiError::NotFound("recording file not found".into());
     let input = recording_file(&app, &rec.path).ok_or_else(missing)?;
     let Some(input_mtime) = db::file_mtime(&input) else {
@@ -590,11 +600,14 @@ struct TrimReq {
     end_iso: String,
     #[serde(default)]
     watermark: bool,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 async fn trim(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<TrimReq>,
 ) -> R<(StatusCode, Json<Value>)> {
     require_cap(&user, user.role.can_manage_cameras(), "recordings")?;
@@ -603,7 +616,7 @@ async fn trim(
     if !(1.0..=3600.0).contains(&secs(end - start)) {
         return Err(bad("trim range must be 1..=3600 seconds"));
     }
-    let (cam, mut segs) = {
+    let (cam, mut segs, should_lock, protected) = {
         let conn = app.db.lock().unwrap();
         let cam = db::get_camera(&conn, &req.camera_id)?
             .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
@@ -614,8 +627,24 @@ async fn trim(
             ));
         }
         let segs = load_segments(&conn, &cam.id, clip_seconds(&app, &cam), start, end)?;
-        (cam, segs)
+        let mut lock_out = false;
+        let seg_ids: Vec<i64> = segs.iter().map(|s| s.id).collect();
+        let protected = crate::playback_ops::collect_protection(&conn, &seg_ids)?;
+        for s in &segs {
+            if db::get_recording(&conn, s.id)?.is_some_and(|r| r.locked)
+                || !crate::forensics::is_recording_held(&conn, s.id)?.is_empty()
+            {
+                lock_out = true;
+            }
+        }
+        (cam, segs, lock_out, protected)
     };
+    let supplied_pw = req.password.as_deref().or_else(|| {
+        headers
+            .get("x-download-password")
+            .and_then(|v| v.to_str().ok())
+    });
+    crate::forensics::require_unprotected(protected, supplied_pw).await?;
     // Segment ends are estimates: skip a clip that really ended before `start`,
     // or a stream copy would return its last seconds under the wrong time.
     if let Some(s) = segs.first().filter(|s| s.start < start)
@@ -715,6 +744,9 @@ async fn trim(
         )));
     }
     let id = conn.last_insert_rowid();
+    if should_lock {
+        db::set_recording_locked(&conn, id, true)?;
+    }
     log_op(
         &conn,
         &user.username,

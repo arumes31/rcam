@@ -144,6 +144,7 @@ const NOTIF_KIND_LABELS = {
 const NOTIF_KINDS = Object.keys(NOTIF_KIND_LABELS);
 const TAB_CAPS = {
   cases: 'manage_cameras',
+  fleet: 'manage_cameras',
   cameras: 'manage_cameras',
   rules: 'manage_rules',
   notifications: 'manage_system',
@@ -202,6 +203,9 @@ function showLogin() {
   if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
   if (window.RcamDash && window.RcamDash.closeProfileModal) window.RcamDash.closeProfileModal();
   if (window.RcamPlayback && window.RcamPlayback.cleanup) window.RcamPlayback.cleanup();
+  if (window.RcamOps && window.RcamOps.cleanup) window.RcamOps.cleanup();
+  if (window.RcamForensics && window.RcamForensics.cleanup) window.RcamForensics.cleanup();
+  if (window.RcamFleet && window.RcamFleet.cleanup) window.RcamFleet.cleanup();
   if (liveEnhHandle && liveEnhHandle.destroy) { liveEnhHandle.destroy(); liveEnhHandle = null; }
   if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
   if (mapCanvasHandle && mapCanvasHandle.destroy) { mapCanvasHandle.destroy(); mapCanvasHandle = null; }
@@ -222,6 +226,8 @@ function showToast(msg, cls) {
   toastEl.className = 'toast' + (cls ? ' ' + cls : '');
   toastEl.classList.remove('hidden');
 }
+function toast(msg, cls) { showToast(msg, cls); }
+window.toast = toast;
 function hideToast() {
   if (toastEl) toastEl.classList.add('hidden');
 }
@@ -452,19 +458,31 @@ $('#logout').addEventListener('click', () => {
 
 const LOADERS = {
   dashboard: () => window.RcamDash && window.RcamDash.loadDashboard($('#tab-dashboard')),
-  live: () => { loadLive(); loadAlerts(); loadIo(); loadGroups(); loadLiveLayouts(); loadLiveModes(); },
+  live: () => {
+    loadLive(); loadAlerts(); loadIo(); loadGroups(); loadLiveLayouts(); loadLiveModes();
+    if (window.RcamOps && window.RcamOps.mountLiveBar) window.RcamOps.mountLiveBar($('#live-ops-bar'));
+  },
   recordings: () => {
     if (window.RcamPlayback) window.RcamPlayback.loadRecordingsEnhanced($('#recordings-workbench'));
     return loadRecordings();
   },
   detections: () => window.RcamPlayback && window.RcamPlayback.loadDetectionsTab($('#tab-detections')),
   cases: () => window.RcamPlayback && window.RcamPlayback.loadCasesTab($('#tab-cases')),
+  alarms: () => window.RcamOps && window.RcamOps.loadAlarmsTab($('#tab-alarms')),
+  review: () => window.RcamForensics && window.RcamForensics.loadReviewTab($('#tab-review')),
+  fleet: () => window.RcamFleet && window.RcamFleet.loadFleetTab($('#tab-fleet')),
   optics: loadOptics,
   cameras: loadCameras,
   events: loadEvents,
   rules: () => { loadRules(); loadModes(); loadGeofences(); },
   notifications: loadNotifications,
-  analytics: loadAnalytics,
+  analytics: () => {
+    const r = loadAnalytics();
+    if (window.RcamForensics && window.RcamForensics.loadWatchlistsPanel) {
+      window.RcamForensics.loadWatchlistsPanel($('#analytics-watchlists-mount'));
+    }
+    return r;
+  },
   users: loadUsers,
   logs: loadLogs,
   system: loadSystem,
@@ -503,6 +521,9 @@ async function enterApp(user) {
   applyDensityButtons();
   if (window.RcamDash) window.RcamDash.init();
   if (window.RcamPlayback) window.RcamPlayback.init();
+  if (window.RcamOps) window.RcamOps.init();
+  if (window.RcamForensics) window.RcamForensics.init();
+  if (window.RcamFleet) window.RcamFleet.init();
   if (window.RcamCanvas) {
     window.RcamCanvas.init({ webhookPresetSelect: $('#webhook-preset'), webhookPresetValue: 'generic' });
     if (!liveEnhHandle) {
@@ -519,9 +540,9 @@ async function enterApp(user) {
   renderStudyBanner();
   switchTab('live');
   if (alertTimer) clearInterval(alertTimer);
-  alertTimer = setInterval(() => { if (currentUser) loadAlerts().catch(() => {}); }, 5000);
+  alertTimer = setInterval(() => { if (currentUser) loadAlerts(true).catch(() => {}); }, 5000);
   if (statusTimer) clearInterval(statusTimer);
-  statusTimer = setInterval(() => { if (currentUser) loadStatusVitals().catch(() => {}); }, 10000);
+  statusTimer = setInterval(() => { if (currentUser) loadStatusVitals(true).catch(() => {}); }, 10000);
   if (clockTimer) clearInterval(clockTimer);
   updateClock();
   clockTimer = setInterval(updateClock, 1000);
@@ -561,20 +582,113 @@ const MSE_AV_CODECS = [
   ...MSE_CODECS,
 ];
 
-async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled) {
-  const ms = new MediaSource();
-  video.src = URL.createObjectURL(ms);
-  let sourceBuffer = null;
-  let reader = null;
+async function waitIceGathering(pc, timeoutMs = 1500) {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise((resolve) => {
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', onChange);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onChange = () => { if (pc.iceGatheringState === 'complete') done(); };
+    const timer = setTimeout(done, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onChange);
+  });
+}
+
+async function tryWebRtc(video, camId, signal) {
+  if (typeof RTCPeerConnection === 'undefined') return null;
+  let pc;
+  try {
+    pc = new RTCPeerConnection();
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    let gotVideo = false;
+    const trackReady = new Promise((resolve) => {
+      pc.ontrack = (ev) => {
+        if (ev.track && ev.track.kind === 'video' && ev.streams && ev.streams[0]) {
+          gotVideo = true;
+          video.srcObject = ev.streams[0];
+          resolve(true);
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') resolve(false);
+      };
+    });
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitIceGathering(pc, 1500);
+    const sdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+    const res = await fetch('/api/cameras/' + encodeURIComponent(camId) + '/webrtc', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token(), 'Content-Type': 'application/sdp' },
+      body: sdp,
+      signal,
+    });
+    if (!res.ok) { pc.close(); return null; }
+    const answerSdp = await res.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    const ok = await Promise.race([
+      trackReady,
+      new Promise((r) => setTimeout(() => r(false), 4000)),
+    ]);
+    if (!ok || !gotVideo) {
+      try { pc.close(); } catch (_) {}
+      try { video.srcObject = null; } catch (_) {}
+      return null;
+    }
+    video.play().catch(() => {});
+    return () => { try { pc.close(); } catch (e) {} try { video.srcObject = null; } catch (e) {} };
+  } catch (e) {
+    if (pc) { try { pc.close(); } catch (_) {} }
+    return null;
+  }
+}
+
+async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled, retryAttempt = 0) {
+  const prev = livePlayers.get(camId);
+  if (prev) prev.stop();
+  const ctrl = new AbortController();
   let closed = false;
+  let reader = null;
+  let sourceBuffer = null;
+  let retryTimer = null;
+  let rtcCleanup = null;
+  let objUrl = null;
 
   const stop = () => {
     closed = true;
-    if (reader) { try { reader.cancel(); } catch (e) {} }
-    try { video.src = ''; } catch (e) {}
+    ctrl.abort();
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    if (rtcCleanup) { rtcCleanup(); rtcCleanup = null; }
+    if (reader) { try { reader.cancel(); } catch (e) {} reader = null; }
+    try { video.src = ''; video.srcObject = null; } catch (e) {}
+    if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} objUrl = null; }
   };
   livePlayers.set(camId, { stop });
   const isClosed = () => closed;
+
+  if (localStorage.getItem('rcam_prefer_webrtc') === '1' && !stream && retryAttempt === 0) {
+    rtcCleanup = await tryWebRtc(video, camId, ctrl.signal);
+    if (closed) { if (rtcCleanup) rtcCleanup(); return; }
+    if (rtcCleanup) { clearTileError(camId); return; }
+  }
+
+  const ms = new MediaSource();
+  objUrl = URL.createObjectURL(ms);
+  video.src = objUrl;
+
+  const scheduleReconnect = () => {
+    if (closed || activeTab !== 'live') return;
+    const delay = Math.min(10000, 1000 * Math.pow(2, retryAttempt));
+    retryTimer = setTimeout(() => {
+      if (!closed && activeTab === 'live') {
+        stop();
+        connectLive(video, camId, stream, allowAudio, retryAttempt + 1);
+      }
+    }, delay);
+  };
 
   ms.addEventListener('sourceopen', async () => {
     const codecs = allowAudio ? MSE_AV_CODECS : MSE_CODECS;
@@ -594,44 +708,75 @@ async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled) 
       if (stream) qs.set('stream', stream);
       if (allowAudio) qs.set('audio', '1');
       const query = qs.toString();
-      const res = await fetch('/api/cameras/' + camId + '/live' + (query ? '?' + query : ''), {
-        headers: { Authorization: 'Bearer ' + token() },
+      const headers = { Authorization: 'Bearer ' + token() };
+      if (retryAttempt > 0) headers['X-Rcam-Background'] = '1';
+      const res = await fetch('/api/cameras/' + encodeURIComponent(camId) + '/live' + (query ? '?' + query : ''), {
+        headers,
+        signal: ctrl.signal,
       });
+      if (res.status === 401) { stop(); showLogin(); return; }
+      if (closed) { if (res.body) { try { res.body.cancel(); } catch (_) {} } return; }
       if (!res.ok || !res.body) throw new Error('live stream HTTP ' + res.status);
+      clearTileError(camId);
       reader = res.body.getReader();
       video.play().catch(() => {});
-      pump(reader, video, ms, () => sourceBuffer, isClosed);
+      const ended = await pump(reader, video, ms, () => sourceBuffer, isClosed);
+      if (ended && !closed) scheduleReconnect();
     } catch (e) {
+      if (closed || (e && e.name === 'AbortError')) return;
       markTileError(camId, e.message);
-      stop();
+      scheduleReconnect();
     }
   });
 }
 
 async function pump(reader, video, ms, getBuffer, isClosed) {
   const bufferAheadLimit = 3; // seconds
-  while (!isClosed()) {
-    let chunk;
-    try { chunk = await reader.read(); } catch (e) { break; }
-    if (chunk.done) break;
-    const sb = getBuffer();
-    if (!sb || ms.readyState !== 'open') continue;
-    // backpressure: stay within bufferAheadLimit ahead of playback
-    while (!isClosed() && sb.buffered.length &&
-           sb.buffered.end(sb.buffered.length - 1) - video.currentTime > bufferAheadLimit) {
-      await new Promise((r) => setTimeout(r, 100));
+  let eof = false;
+  try {
+    while (!isClosed()) {
+      let chunk;
+      try { chunk = await reader.read(); } catch (e) { eof = true; break; }
+      if (chunk.done) { eof = true; break; }
+      const sb = getBuffer();
+      if (!sb || ms.readyState !== 'open') continue;
+      // Shared live hubs deliver fragments starting at the upstream timestamp; seek
+      // late joiners forward before backpressure so playback does not stall at t=0.
+      if (sb.buffered.length && video.currentTime < sb.buffered.start(0)) {
+        try { video.currentTime = sb.buffered.start(0); } catch (e) {}
+      }
+      // backpressure: stay within bufferAheadLimit ahead of playback
+      while (!isClosed() && ms.readyState === 'open' && sb.buffered.length &&
+             sb.buffered.end(sb.buffered.length - 1) - video.currentTime > bufferAheadLimit) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (isClosed() || ms.readyState !== 'open') break;
+      try {
+        if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+        if (isClosed() || ms.readyState !== 'open') break;
+        sb.appendBuffer(chunk.value);
+      } catch (e) {
+        // QuotaExceededError etc: wait for the browser to consume, then retry once
+        await new Promise((r) => setTimeout(r, 250));
+        if (isClosed() || ms.readyState !== 'open') break;
+        try { sb.appendBuffer(chunk.value); } catch (e2) { eof = true; break; }
+      }
     }
-    if (isClosed()) break;
-    try {
-      if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
-      sb.appendBuffer(chunk.value);
-    } catch (e) {
-      // QuotaExceededError etc: wait for the browser to consume, then retry once
-      await new Promise((r) => setTimeout(r, 250));
-      try { sb.appendBuffer(chunk.value); } catch (e2) { break; }
-    }
+  } finally {
+    try { reader.cancel(); } catch (e) {}
   }
   try { if (ms.readyState === 'open') ms.endOfStream(); } catch (e) {}
+  return eof;
+}
+
+function clearTileError(camId) {
+  const el = document.querySelector(`.tile[data-cam="${camId}"] .dot`);
+  if (el && el.classList.contains('err')) {
+    el.classList.remove('err');
+    const cam = camerasCache.find((c) => c.id === camId);
+    if (cam && cam.recording) { el.textContent = '● REC'; el.classList.add('on'); }
+    else el.textContent = 'LIVE';
+  }
 }
 
 function markTileError(camId, message) {
@@ -821,10 +966,13 @@ function renderLiveTiles(cams, seq) {
   if (liveEnhHandle && liveEnhHandle.refresh) liveEnhHandle.refresh();
 }
 
-async function renderAlertLayout(layout, seq) {
+async function renderAlertLayout(layout, seq, bg = false) {
   if (seq !== liveRenderSeq) return;
   let events;
-  try { events = await (await api('/api/events?limit=200')).json(); } catch (e) { return; }
+  try {
+    const opts = bg ? { headers: { 'X-Rcam-Background': '1' } } : undefined;
+    events = await (await api('/api/events?limit=200', opts)).json();
+  } catch (e) { return; }
   if (seq !== liveRenderSeq || !activeTab || activeTab !== 'live') return;
   const kinds = (layout.alert_kinds || []).filter(Boolean);
   const cutoff = Date.now() - 10 * 60 * 1000;
@@ -861,7 +1009,7 @@ async function loadLive() {
   if (layout && layout.kind === 'alert') {
     liveAlertKey = '';
     await renderAlertLayout(layout, seq);
-    liveAlertTimer = setInterval(() => { renderAlertLayout(layout, seq).catch(() => {}); }, 5000);
+    liveAlertTimer = setInterval(() => { renderAlertLayout(layout, seq, true).catch(() => {}); }, 5000);
     return;
   }
   if (!layout) {
@@ -901,9 +1049,12 @@ async function loadLive() {
   }
 }
 
-async function loadAlerts() {
+async function loadAlerts(bg = false) {
   let events;
-  try { events = await (await api('/api/events?limit=30')).json(); } catch (e) { return; }
+  try {
+    const opts = bg ? { headers: { 'X-Rcam-Background': '1' } } : undefined;
+    events = await (await api('/api/events?limit=30', opts)).json();
+  } catch (e) { return; }
   const list = $('#alert-list');
   if (!events.length) { list.innerHTML = '<p class="hint">No events yet.</p>'; return; }
   const motionNow = new Set();
@@ -4607,9 +4758,12 @@ function updateClock() {
   el.textContent = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
 }
 
-async function loadStatusVitals() {
+async function loadStatusVitals(bg = false) {
   let st;
-  try { st = await (await api('/api/status')).json(); } catch (e) { return; }
+  try {
+    const opts = bg ? { headers: { 'X-Rcam-Background': '1' } } : undefined;
+    st = await (await api('/api/status', opts)).json();
+  } catch (e) { return; }
   statusCache = st;
   const cams = st.cameras || [];
   const online = cams.filter((c) => c.running).length;

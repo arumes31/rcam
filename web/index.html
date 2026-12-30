@@ -124,6 +124,18 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3z"/></svg>
           <span>Cases</span>
         </button>
+        <button type="button" data-tab="alarms" class="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M12 3l9 16H3z"/><path d="M12 9v4M12 16h.01"/></svg>
+          <span>Alarms</span>
+        </button>
+        <button type="button" data-tab="review" class="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/></svg>
+          <span>Review</span>
+        </button>
+        <button type="button" data-tab="fleet" class="tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M12 3l8 4v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span>Fleet &amp; Sec</span>
+        </button>
         <button type="button" data-tab="optics" class="tab">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/></svg>
           <span>Optical Diag</span>
@@ -179,6 +191,7 @@
 
         <!-- Live -->
         <section id="tab-live" class="tab-panel live-panel">
+          <div id="live-ops-bar"></div>
           <div class="toolbar">
             <label class="inline-label">Layout <select id="live-layout"><option value="">All cameras (auto)</option></select></label>
             <label class="inline-label">Mode <select id="live-mode"><option value="">—</option></select></label>
@@ -380,6 +393,15 @@
 
         <!-- Cases -->
         <section id="tab-cases" class="tab-panel hidden"></section>
+
+        <!-- Alarms -->
+        <section id="tab-alarms" class="tab-panel hidden"></section>
+
+        <!-- Review & Forensics -->
+        <section id="tab-review" class="tab-panel hidden"></section>
+
+        <!-- Fleet & Security -->
+        <section id="tab-fleet" class="tab-panel hidden"></section>
 
         <!-- Optical Diag -->
         <section id="tab-optics" class="tab-panel hidden">
@@ -1045,6 +1067,7 @@
               <tbody id="an-search-rows"></tbody>
             </table>
           </div>
+          <div id="analytics-watchlists-mount"></div>
         </section>
 
         <!-- Users -->
@@ -1349,5 +1372,8 @@
   <script src="/dashboard-account.js"></script>
   <script src="/playback-cases.js"></script>
   <script src="/canvas-editors.js"></script>
+  <script src="/operator-ops.js"></script>
+  <script src="/forensics-analytics.js"></script>
+  <script src="/fleet-security.js"></script>
 </body>
 </html>

@@ -13,7 +13,7 @@ use crate::media;
 use crate::notify::{self, NotificationPayload};
 use crate::schedule;
 
-pub const CAMERA_EVENT_KINDS: [&str; 27] = [
+pub const CAMERA_EVENT_KINDS: [&str; 30] = [
     "motion",
     "camera_lost",
     "camera_resumed",
@@ -28,6 +28,9 @@ pub const CAMERA_EVENT_KINDS: [&str; 27] = [
     "pet",
     "package",
     "plate",
+    "plate_block",
+    "plate_vip",
+    "plate_allow",
     "face",
     "intrusion",
     "loitering",
@@ -58,6 +61,7 @@ pub enum Trigger {
         camera_id: String,
         kind: String,
         detail: String,
+        meta: Option<Box<crate::watchlists::DetectionMeta>>,
     },
     Webhook {
         token: String,
@@ -336,9 +340,42 @@ fn load_camera(app: &AppState, camera_id: &str) -> Option<db::Camera> {
     db::get_camera(&conn, camera_id).ok().flatten()
 }
 
-fn insert_event(app: &AppState, camera_id: &str, kind: &str, detail: Option<&str>) {
-    let conn = app.db.lock().unwrap();
-    let _ = db::insert_event(&conn, camera_id, kind, detail);
+fn publish_event_effects(
+    app: &Arc<AppState>,
+    id: i64,
+    camera_id: &str,
+    camera_name: &str,
+    kind: &str,
+    detail: Option<&str>,
+) {
+    crate::live_ops::event_bus().publish(serde_json::json!({ "id": id }));
+    let app2 = app.clone();
+    let payload = serde_json::json!({
+        "event": kind,
+        "camera_id": camera_id,
+        "camera_name": camera_name,
+        "detail": detail.unwrap_or(""),
+        "timestamp": db::now(),
+    });
+    tokio::spawn(async move {
+        crate::telemetry::mqtt_publish_alert(&app2, &payload).await;
+    });
+}
+
+fn insert_event(app: &Arc<AppState>, camera_id: &str, kind: &str, detail: Option<&str>) {
+    let (id, cam_name) = {
+        let conn = app.db.lock().unwrap();
+        let Ok(id) = db::insert_event(&conn, camera_id, kind, detail) else {
+            return;
+        };
+        let cam_name = db::get_camera(&conn, camera_id)
+            .ok()
+            .flatten()
+            .map(|c| c.name)
+            .unwrap_or_else(|| camera_id.to_string());
+        (id, cam_name)
+    };
+    publish_event_effects(app, id, camera_id, &cam_name, kind, detail);
 }
 
 fn system_log(app: &AppState, action: &str, detail: &str) {
@@ -379,13 +416,68 @@ impl WorkerState {
                 camera_id,
                 kind,
                 detail,
+                meta,
             } => {
                 let Some(cam) = load_camera(app, &camera_id) else {
                     return;
                 };
-                insert_event(app, &camera_id, &kind, Some(&detail));
+                let (ev_id, plate_hit) = {
+                    let conn = app.db.lock().unwrap();
+                    let tx = match conn.unchecked_transaction() {
+                        Ok(tx) => tx,
+                        Err(_) => return,
+                    };
+                    let Ok(id) = db::insert_event(&tx, &camera_id, &kind, Some(&detail)) else {
+                        return;
+                    };
+                    let mut hit = None;
+                    if let Some(m) = meta.as_deref() {
+                        if let Err(e) =
+                            crate::watchlists::insert_event_object(&tx, id, &camera_id, m)
+                        {
+                            tracing::warn!("insert_event_object failed for event {id}: {e}");
+                        }
+                        if !m.plate.trim().is_empty() || !m.plate_raw.trim().is_empty() {
+                            let raw = if m.plate.trim().is_empty() {
+                                &m.plate_raw
+                            } else {
+                                &m.plate
+                            };
+                            hit = crate::watchlists::match_plate_watchlist(&tx, raw)
+                                .ok()
+                                .flatten()
+                                .map(|(list_kind, label)| (raw.to_string(), list_kind, label));
+                        }
+                    }
+                    if tx.commit().is_err() {
+                        return;
+                    }
+                    (id, hit)
+                };
+                publish_event_effects(app, ev_id, &camera_id, &cam.name, &kind, Some(&detail));
                 self.fire_rules(app, &kind, Some(&camera_id), None);
                 self.queue_notification(app, &kind, &camera_id, &cam.name, &detail);
+                if let Some((plate, list_kind, label)) = plate_hit {
+                    let plate_kind = match list_kind.as_str() {
+                        "block" | "blocklist" => Some("plate_block"),
+                        "vip" => Some("plate_vip"),
+                        "allow" | "allowlist" => Some("plate_allow"),
+                        _ => None,
+                    };
+                    if let Some(pk) = plate_kind {
+                        let pdetail = if label.is_empty() {
+                            format!("plate={plate} list={list_kind}")
+                        } else {
+                            format!("plate={plate} list={list_kind} label={label}")
+                        };
+                        app.automation.send(Trigger::Event {
+                            camera_id: camera_id.clone(),
+                            kind: pk.into(),
+                            detail: pdetail,
+                            meta: None,
+                        });
+                    }
+                }
             }
             Trigger::CameraEvent { camera_id, kind } => {
                 if !CAMERA_EVENT_KINDS.contains(&kind.as_str()) {
@@ -485,6 +577,12 @@ impl WorkerState {
         event_camera: Option<&str>,
         payload: Option<&Value>,
     ) {
+        {
+            let conn = app.db.lock().unwrap();
+            if crate::telemetry::is_suppressed(&conn, event_camera, chrono::Utc::now()) {
+                return;
+            }
+        }
         let descriptions: Vec<String> = rule.actions.iter().map(describe_action).collect();
         let ev_cam = event_camera.unwrap_or("external");
         insert_event(
@@ -527,16 +625,35 @@ impl WorkerState {
                 let app2 = app.clone();
                 let rule_name = rule.name.clone();
                 tokio::spawn(async move {
-                    let cam = load_camera(&app2, &cam_id);
-                    let res = match cam {
-                        Some(c) => media::save_snapshot(
+                    let loaded = {
+                        let conn = app2.db.lock().unwrap();
+                        db::get_camera(&conn, &cam_id).ok().flatten().map(|c| {
+                            let masks = crate::cam_ops::masks_for_camera(&conn, &cam_id)
+                                .unwrap_or_default();
+                            let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &cam_id, 5);
+                            let rot = crate::hardware_ops::hardware_config_for(&conn, &cam_id)
+                                .rotation_deg;
+                            let vf = crate::api::append_rotation_vf(
+                                crate::cam_ops::vf_for_camera(&c, &masks, dyn_active),
+                                rot,
+                            );
+                            (c, vf)
+                        })
+                    };
+                    let res = match loaded {
+                        Some((c, vf)) => match media::capture_snapshot_filtered(
                             &app2.cfg.ffmpeg_path,
                             &c.rtsp_url,
-                            &app2.cfg.data_dir,
-                            &cam_id,
+                            &c.transport,
+                            vf.as_deref(),
                         )
                         .await
-                        .map(|(rel, _)| rel),
+                        {
+                            Ok(bytes) => {
+                                media::write_snapshot(&app2.cfg.data_dir, &cam_id, &bytes).await
+                            }
+                            Err(e) => Err(e),
+                        },
                         None => Err(anyhow::anyhow!("camera not found")),
                     };
                     match res {
@@ -782,14 +899,19 @@ impl WorkerState {
             db::list_rules(&conn).unwrap_or_default()
         };
         let local = Local::now();
+        let is_holiday = {
+            let conn = app.db.lock().unwrap();
+            crate::telemetry::is_holiday(&conn, &local.format("%Y-%m-%d").to_string()).is_some()
+        };
         let mut seen = Vec::new();
         for rule in rules.into_iter().filter(|r| r.enabled && r.rule_type == 1) {
             seen.push(rule.id);
-            let active = rule
-                .schedule
-                .as_deref()
-                .map(|s| !s.is_empty() && schedule::allowed_at(s, &local))
-                .unwrap_or(false);
+            let active = !is_holiday
+                && rule
+                    .schedule
+                    .as_deref()
+                    .map(|s| !s.is_empty() && schedule::allowed_at(s, &local))
+                    .unwrap_or(false);
             let prev = self.sched_prev.insert(rule.id, active).unwrap_or(false);
             if active && !prev {
                 self.execute_rule_actions(app, &rule, "schedule", None, None);

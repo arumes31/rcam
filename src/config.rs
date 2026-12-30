@@ -42,6 +42,9 @@ pub struct Config {
     /// Allow unauthenticated access to `/recordings/*` (false = require Bearer or signed URL).
     #[serde(default)]
     pub public_recordings: bool,
+    /// Reverse proxies (address or CIDR) whose X-Forwarded-For is trusted.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 fn default_listen() -> String {
@@ -96,6 +99,10 @@ impl Config {
             !self.admin_password.is_empty(),
             "admin_password must not be empty"
         );
+        for p in &self.trusted_proxies {
+            crate::security_ops::Cidr::parse(p)
+                .map_err(|e| anyhow::anyhow!("trusted_proxies: {e}"))?;
+        }
         anyhow::ensure!(self.segment_seconds >= 5, "segment_seconds must be >= 5");
         anyhow::ensure!(
             (5..=300).contains(&self.pre_record_seconds),

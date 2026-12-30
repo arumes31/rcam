@@ -582,30 +582,62 @@ const MSE_AV_CODECS = [
   ...MSE_CODECS,
 ];
 
-async function tryWebRtc(video, camId) {
+async function waitIceGathering(pc, timeoutMs = 1500) {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise((resolve) => {
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', onChange);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onChange = () => { if (pc.iceGatheringState === 'complete') done(); };
+    const timer = setTimeout(done, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onChange);
+  });
+}
+
+async function tryWebRtc(video, camId, signal) {
   if (typeof RTCPeerConnection === 'undefined') return null;
   let pc;
   try {
     pc = new RTCPeerConnection();
     pc.addTransceiver('video', { direction: 'recvonly' });
     pc.addTransceiver('audio', { direction: 'recvonly' });
+    let gotVideo = false;
     const trackReady = new Promise((resolve) => {
       pc.ontrack = (ev) => {
-        if (ev.streams && ev.streams[0]) video.srcObject = ev.streams[0];
-        resolve(true);
+        if (ev.track && ev.track.kind === 'video' && ev.streams && ev.streams[0]) {
+          gotVideo = true;
+          video.srcObject = ev.streams[0];
+          resolve(true);
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') resolve(false);
       };
     });
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    await waitIceGathering(pc, 1500);
+    const sdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
     const res = await fetch('/api/cameras/' + encodeURIComponent(camId) + '/webrtc', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token(), 'Content-Type': 'application/sdp' },
-      body: offer.sdp,
+      body: sdp,
+      signal,
     });
     if (!res.ok) { pc.close(); return null; }
     const answerSdp = await res.text();
     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
-    await Promise.race([trackReady, new Promise((r) => setTimeout(r, 4000))]);
+    const ok = await Promise.race([
+      trackReady,
+      new Promise((r) => setTimeout(() => r(false), 4000)),
+    ]);
+    if (!ok || !gotVideo) {
+      try { pc.close(); } catch (_) {}
+      try { video.srcObject = null; } catch (_) {}
+      return null;
+    }
     video.play().catch(() => {});
     return () => { try { pc.close(); } catch (e) {} try { video.srcObject = null; } catch (e) {} };
   } catch (e) {
@@ -616,31 +648,35 @@ async function tryWebRtc(video, camId) {
 
 async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled, retryAttempt = 0) {
   const prev = livePlayers.get(camId);
-  if (prev && retryAttempt === 0) prev.stop();
+  if (prev) prev.stop();
+  const ctrl = new AbortController();
   let closed = false;
   let reader = null;
   let sourceBuffer = null;
   let retryTimer = null;
   let rtcCleanup = null;
+  let objUrl = null;
 
   const stop = () => {
     closed = true;
+    ctrl.abort();
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
     if (rtcCleanup) { rtcCleanup(); rtcCleanup = null; }
-    if (reader) { try { reader.cancel(); } catch (e) {} }
+    if (reader) { try { reader.cancel(); } catch (e) {} reader = null; }
     try { video.src = ''; video.srcObject = null; } catch (e) {}
+    if (objUrl) { try { URL.revokeObjectURL(objUrl); } catch (e) {} objUrl = null; }
   };
   livePlayers.set(camId, { stop });
   const isClosed = () => closed;
 
   if (localStorage.getItem('rcam_prefer_webrtc') === '1' && !stream && retryAttempt === 0) {
-    rtcCleanup = await tryWebRtc(video, camId);
+    rtcCleanup = await tryWebRtc(video, camId, ctrl.signal);
     if (closed) { if (rtcCleanup) rtcCleanup(); return; }
-    if (rtcCleanup) return;
+    if (rtcCleanup) { clearTileError(camId); return; }
   }
 
   const ms = new MediaSource();
-  const objUrl = URL.createObjectURL(ms);
+  objUrl = URL.createObjectURL(ms);
   video.src = objUrl;
 
   const scheduleReconnect = () => {
@@ -648,7 +684,7 @@ async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled, 
     const delay = Math.min(10000, 1000 * Math.pow(2, retryAttempt));
     retryTimer = setTimeout(() => {
       if (!closed && activeTab === 'live') {
-        try { URL.revokeObjectURL(objUrl); } catch (e) {}
+        stop();
         connectLive(video, camId, stream, allowAudio, retryAttempt + 1);
       }
     }, delay);
@@ -672,15 +708,22 @@ async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled, 
       if (stream) qs.set('stream', stream);
       if (allowAudio) qs.set('audio', '1');
       const query = qs.toString();
-      const res = await fetch('/api/cameras/' + camId + '/live' + (query ? '?' + query : ''), {
-        headers: { Authorization: 'Bearer ' + token() },
+      const headers = { Authorization: 'Bearer ' + token() };
+      if (retryAttempt > 0) headers['X-Rcam-Background'] = '1';
+      const res = await fetch('/api/cameras/' + encodeURIComponent(camId) + '/live' + (query ? '?' + query : ''), {
+        headers,
+        signal: ctrl.signal,
       });
+      if (res.status === 401) { stop(); showLogin(); return; }
+      if (closed) { if (res.body) { try { res.body.cancel(); } catch (_) {} } return; }
       if (!res.ok || !res.body) throw new Error('live stream HTTP ' + res.status);
+      clearTileError(camId);
       reader = res.body.getReader();
       video.play().catch(() => {});
       const ended = await pump(reader, video, ms, () => sourceBuffer, isClosed);
       if (ended && !closed) scheduleReconnect();
     } catch (e) {
+      if (closed || (e && e.name === 'AbortError')) return;
       markTileError(camId, e.message);
       scheduleReconnect();
     }
@@ -690,34 +733,50 @@ async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled, 
 async function pump(reader, video, ms, getBuffer, isClosed) {
   const bufferAheadLimit = 3; // seconds
   let eof = false;
-  while (!isClosed()) {
-    let chunk;
-    try { chunk = await reader.read(); } catch (e) { eof = true; break; }
-    if (chunk.done) { eof = true; break; }
-    const sb = getBuffer();
-    if (!sb || ms.readyState !== 'open') continue;
-    // Shared live hubs deliver fragments starting at the upstream timestamp; seek
-    // late joiners forward before backpressure so playback does not stall at t=0.
-    if (sb.buffered.length && video.currentTime < sb.buffered.start(0)) {
-      try { video.currentTime = sb.buffered.start(0); } catch (e) {}
+  try {
+    while (!isClosed()) {
+      let chunk;
+      try { chunk = await reader.read(); } catch (e) { eof = true; break; }
+      if (chunk.done) { eof = true; break; }
+      const sb = getBuffer();
+      if (!sb || ms.readyState !== 'open') continue;
+      // Shared live hubs deliver fragments starting at the upstream timestamp; seek
+      // late joiners forward before backpressure so playback does not stall at t=0.
+      if (sb.buffered.length && video.currentTime < sb.buffered.start(0)) {
+        try { video.currentTime = sb.buffered.start(0); } catch (e) {}
+      }
+      // backpressure: stay within bufferAheadLimit ahead of playback
+      while (!isClosed() && ms.readyState === 'open' && sb.buffered.length &&
+             sb.buffered.end(sb.buffered.length - 1) - video.currentTime > bufferAheadLimit) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (isClosed() || ms.readyState !== 'open') break;
+      try {
+        if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+        if (isClosed() || ms.readyState !== 'open') break;
+        sb.appendBuffer(chunk.value);
+      } catch (e) {
+        // QuotaExceededError etc: wait for the browser to consume, then retry once
+        await new Promise((r) => setTimeout(r, 250));
+        if (isClosed() || ms.readyState !== 'open') break;
+        try { sb.appendBuffer(chunk.value); } catch (e2) { eof = true; break; }
+      }
     }
-    // backpressure: stay within bufferAheadLimit ahead of playback
-    while (!isClosed() && sb.buffered.length &&
-           sb.buffered.end(sb.buffered.length - 1) - video.currentTime > bufferAheadLimit) {
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (isClosed()) break;
-    try {
-      if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
-      sb.appendBuffer(chunk.value);
-    } catch (e) {
-      // QuotaExceededError etc: wait for the browser to consume, then retry once
-      await new Promise((r) => setTimeout(r, 250));
-      try { sb.appendBuffer(chunk.value); } catch (e2) { eof = true; break; }
-    }
+  } finally {
+    try { reader.cancel(); } catch (e) {}
   }
   try { if (ms.readyState === 'open') ms.endOfStream(); } catch (e) {}
   return eof;
+}
+
+function clearTileError(camId) {
+  const el = document.querySelector(`.tile[data-cam="${camId}"] .dot`);
+  if (el && el.classList.contains('err')) {
+    el.classList.remove('err');
+    const cam = camerasCache.find((c) => c.id === camId);
+    if (cam && cam.recording) { el.textContent = '● REC'; el.classList.add('on'); }
+    else el.textContent = 'LIVE';
+  }
 }
 
 function markTileError(camId, message) {

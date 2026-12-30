@@ -1614,6 +1614,7 @@ const API_PATHS: &[(&str, &str, &str)] = &[
     ("/hooks/camera/{token}", "post", "Receive a camera event by token"),
     ("/io/{token}", "post", "Report an I/O input by token"),
     ("/recordings/{path}", "get", "Recording file (Bearer or signed URL)"),
+    ("/snapshots/{file}", "get", "Event snapshot image (Bearer or signed URL)"),
     ("/share/{token}", "get", "Shared recording page"),
     ("/share/{token}/media", "get", "Shared recording media"),
     ("/share/{token}/meta", "get", "Shared recording details"),

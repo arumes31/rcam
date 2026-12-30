@@ -577,12 +577,13 @@
 
   // ---- evidence tools ----
 
-  // A header keeps the password out of URLs and access logs, but it can only
-  // carry printable ASCII without outer spaces.
+  // Keep passwords out of URLs and access logs; refuse characters HTTP headers cannot carry.
   function passwordRequest(path, password) {
     if (!password) return [path, {}];
-    if (/^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(password)) return [path, { headers: { 'X-Download-Password': password } }];
-    return [path + query({ password }), {}];
+    if (/^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(password)) {
+      return [path, { headers: { 'X-Download-Password': password } }];
+    }
+    throw new Error('Download password must use printable ASCII without leading or trailing spaces');
   }
 
   // Without `status` the outcome is shown as a toast. Resolves to success.

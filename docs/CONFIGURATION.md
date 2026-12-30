@@ -31,7 +31,7 @@
 - **API keys (`/api/keys`)** use the `rcam_` prefix and ascending scopes: `metrics` → `read` → `control` → `admin`. Non-`admin` keys always receive redacted camera URLs, analytics API keys, and event tokens.
 - **Emergency IP lockout escape:** start with `RCAM_DISABLE_IP_RULES=1` if an allow/deny CIDR misconfiguration locks out remote administration. Loopback is always permitted.
 - **Background polling:** send `X-Rcam-Background: 1` on periodic status/event polls so idle sign-out (`inactivity_minutes`) still triggers for forgotten tabs.
-- **Healthcheck CLI:** `rcam healthcheck` probes `/readyz` on loopback (used by the Docker `HEALTHCHECK`).
+- **Healthcheck CLI:** `rcam healthcheck` probes `/healthz` on loopback (used by the Docker `HEALTHCHECK`).
 - **Storage volume safety:** a cached marker probe (15 s interval, 3-failure debounce) gates both recording and retention so an unmounted or replaced volume never gets indexed over or wiped. Use `POST /api/storage/volumes/default/adopt` to pair a volume intentionally.
 
 ## Roles & Per-Camera Permissions

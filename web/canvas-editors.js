@@ -52,13 +52,17 @@
     ['ptz_preset', 'Move to PTZ preset'],
   ];
 
-  // src/integrations.rs WEBHOOK_PRESETS
+  // src/integrations.rs WEBHOOK_PRESETS + src/telemetry.rs EXTRA_WEBHOOK_PRESETS
   const WEBHOOK_PRESETS = [
     ['generic', 'Generic JSON'],
     ['slack', 'Slack'],
     ['teams', 'Microsoft Teams'],
     ['discord', 'Discord'],
     ['home_assistant', 'Home Assistant'],
+    ['telegram', 'Telegram'],
+    ['gotify', 'Gotify'],
+    ['pushover', 'Pushover'],
+    ['matrix', 'Matrix'],
   ];
 
   const MOTION_COLS = 16;

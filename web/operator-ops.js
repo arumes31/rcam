@@ -188,6 +188,16 @@
     let lastId = null;
     let delay = RETRY_MIN_MS;
     while (active()) {
+      // On plain HTTP/1.1 browsers cap connections at 6/origin; leave headroom
+      // for ordinary API calls when 5+ live camera streams are open.
+      if (location.protocol === 'http:' && document.querySelectorAll('#live-grid video').length >= 5) {
+        setFeed('wait');
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 5000);
+          ctl.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        continue;
+      }
       const conn = new AbortController();
       const abort = () => conn.abort();
       ctl.signal.addEventListener('abort', abort);
@@ -893,6 +903,8 @@
     anchor.before(btn, feed);
   }
 
+  let alarmPollTimer = null;
+
   // Call after every sign-in; the stream belongs to one session.
   function init() {
     injectStyles();
@@ -902,6 +914,13 @@
       document.addEventListener('keydown', onKeydown);
     }
     startStream();
+    if (alarmPollTimer) clearInterval(alarmPollTimer);
+    // Expired snoozes emit no SSE event, so refresh the visible queue periodically.
+    alarmPollTimer = setInterval(() => {
+      if (!currentUser) return;
+      refreshUnread();
+      if (alarmsVisible()) loadAlarms(true);
+    }, 30000);
   }
 
   // Call on sign-out.
@@ -910,6 +929,11 @@
     stream = null;
     clearTimeout(refreshTimer);
     refreshTimer = null;
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastText = '';
+    clearInterval(alarmPollTimer);
+    alarmPollTimer = null;
     stopTour();
     closeDialogs();
     setFeed('off');
@@ -919,6 +943,8 @@
     alarmRows = [];
     if (alarmsRoot) alarmsRoot.innerHTML = '';
     alarmsRoot = null;
+    const bar = document.getElementById('ops-livebar');
+    if (bar) bar.remove();
   }
 
   window.RcamOps = { init, loadAlarmsTab, mountLiveBar, openCommandPalette, cleanup };

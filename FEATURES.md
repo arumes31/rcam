@@ -24,6 +24,7 @@ hosts without proprietary relays or device licenses.
 | 6 | Hardware & optics: per-camera hardware config (rotation, lens role, linked camera), ONVIF Imaging Settings, active deterrence (siren/spotlight/LED), doorbell & talkback | done |
 | 7 | Cases & timeline: chain-of-custody cases with SHA-256 hash-chained audit & manifest export, calendar picker, 24h multi-cam timeline, storyboards, cross-segment trim | done |
 | 8 | Integrations & workstation polish: webhook presets (Slack/Teams/Discord/Home Assistant), detections gallery + 16×9 heatmap, multi-site live proxy, WHEP fallback, canvas editors, dark/light PACS theme, collapsible rail, keyboard shortcuts | done |
+| 9 | Enterprise NVR parity: shared live-stream hub + instant replay + SSE + alarm triage + guard tours + `Ctrl+K` palette; volume-safe retention + pools + failover/bitrate policy + fragmented MP4 + repair + gap tracking; review queue + event frames + ZIP case bundles + redaction + hold integrity + density heatmap; plate watchlists + cosine face matching + polygon/tripwire/occupancy + signed snapshots; scoped API keys + IP rules + login lockouts + tamper-evident log chain + config export/restore + camera uptime SLA + bulk edit + templates + ONVIF clock/reboot + quick-add probe; `/healthz`/`/readyz`/`/metrics` + `rcam healthcheck` + `SIGTERM` drain + holidays + maintenance windows + HMAC webhook retry queue + MQTT 3.1.1 + OpenAPI 3.1 | done |
 
 ## 1. Camera support
 
@@ -159,6 +160,15 @@ hosts without proprietary relays or device licenses.
 - [x] Phone-as-camera ingest (`/livecam/{token}`) — tokenized page uploads JPEG frames to `/livecam/{token}/frame`; MJPEG stream at `/livecam/{token}/stream.mjpg`; manage links via `/api/cameras/{id}/livecam` and `/api/livecam/{id}`
 - [n/a] Dedicated local-display appliance — PWA/kiosk browser covers local display
 - [x] Utilities — `POST /api/cameras/scan` (IP/port scanner), `GET /api/compat` (vendor preset catalog), SHA-256 `POST /api/recordings/{id}/verify` + `/verify-all` (checksum verification), `POST /api/tools/transcode` (video converter)
+
+## 14. Phase 9 enterprise operations, forensics & telemetry
+
+- [x] Shared live hub, instant replay, SSE & alarm triage (`src/live_ops.rs`, `web/operator-ops.js`) — one `ffmpeg` fan-out per camera/stream, 5–120 s replay buffer, `/api/events/stream` SSE with `Last-Event-ID` catch-up, alarm queue (`open`/`acked`/`snoozed`/`closed` with 409 conflict checks), per-user workspace save/restore, guard tours, and `Ctrl+K` command palette
+- [x] Crash-safe storage, volume guard & policy (`src/storage_ops.rs`) — fragmented MP4 ingest (`flush_packets=1`), async cached volume marker probe (3-failure debounce gates recorder & retention), oldest-unlocked-first retention with `dry_run`, storage pools, orphan reclamation, recording gap tracking, backup RTSP failover, `max_bitrate_kbps` cap, and container repair
+- [x] Forensic review, holds & ZIP evidence (`src/forensics.rs`, `web/forensics-analytics.js`) — review queue with bulk mark/undo, cached event-time frames, recording hold enforcement across unlock/delete/migrate/archive/retention/repair, pure-Rust STORE ZIP case bundle (`/api/cases/{id}/bundle`), redacted clip export (multi-box blur + watermark), bookmark search, and 7×24 recording/event density heatmap
+- [x] Structured watchlists, geometry & occupancy (`src/watchlists.rs`) — `event_objects` metadata with signed `/snapshots/{file}` access and retention pruning, normalized plate watchlists (`allow`/`vip`/`block` + match history), polygon/class/size/tripwire filters, cosine face-embedding matching, occupancy areas, and CSV/JSON export
+- [x] Security, fleet lifecycle & compliance (`src/security_ops.rs`, `web/fleet-security.js`) — scoped API keys (`metrics`/`read`/`control`/`admin`) with secret redaction, `trusted_proxies` client-IP resolution, IP allow/deny CIDRs, login lockouts, admin TOTP reset, CSP/`Permissions-Policy`/security headers, SHA-256 tamper-evident system log chain (`/api/logs/verify`), redacted config export/restore, camera uptime SLA & link spans, bulk edit, templates, ONVIF clock/reboot, and `test-source` probe
+- [x] Observability, schedules & integrations (`src/telemetry.rs`) — `/healthz`, `/readyz`, `/metrics` (Prometheus text), `rcam healthcheck` CLI & Docker `HEALTHCHECK`, `SIGTERM` drain, holiday calendar, maintenance window alert suppression, HMAC-signed webhook delivery retry queue + Telegram/Gotify/Pushover/Matrix presets, pure-Rust MQTT 3.1.1 publish/auto-discovery, and `/api/openapi.json` (OpenAPI 3.1)
 
 ## Deliberate non-goals
 

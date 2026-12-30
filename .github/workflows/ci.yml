@@ -46,7 +46,11 @@ jobs:
       - run: node --check web/dashboard-account.js
       - run: node --check web/playback-cases.js
       - run: node --check web/canvas-editors.js
+      - run: node --check web/operator-ops.js
+      - run: node --check web/forensics-analytics.js
+      - run: node --check web/fleet-security.js
       - run: node web/dashboard-account.js
+      - run: node web/fleet-security.js
       - run: cargo test --locked
 
   docker-smoke:

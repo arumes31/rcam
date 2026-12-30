@@ -2184,6 +2184,9 @@
           while (!ctrl.signal.aborted) {
             const { done, value } = await reader.read();
             if (done || ctrl.signal.aborted || ms.readyState !== 'open') break;
+            if (sb.buffered.length && video.currentTime < sb.buffered.start(0)) {
+              try { video.currentTime = sb.buffered.start(0); } catch (_) {}
+            }
             while (!ctrl.signal.aborted && sb.buffered.length &&
                    sb.buffered.end(sb.buffered.length - 1) - video.currentTime > 3) {
               await new Promise((r) => setTimeout(r, 200));

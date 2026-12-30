@@ -2,13 +2,16 @@
 
 // rcam PWA service worker: caches the app shell only. API and media requests
 // always go to the network (never serve stale camera/auth data from cache).
-const CACHE = 'rcam-shell-v2';
+const CACHE = 'rcam-shell-v3';
 const SHELL = [
   '/',
   '/app.js',
   '/dashboard-account.js',
   '/playback-cases.js',
   '/canvas-editors.js',
+  '/operator-ops.js',
+  '/forensics-analytics.js',
+  '/fleet-security.js',
   '/style.css',
   '/manifest.json',
   '/icon.svg',

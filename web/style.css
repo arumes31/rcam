@@ -34,6 +34,59 @@
   --mat: 10px;
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1117;
+  --surface: #121b26;
+  --surface-2: #182330;
+  --well: #05080c;
+  --border: #2a394b;
+  --hairline: #1e2b3b;
+  --tick: #52657b;
+  --text: #e2e8f0;
+  --muted: #93a4b8;
+  --accent: #14b8a6;
+  --accent-hover: #0d9488;
+  --accent-tint: #103235;
+  --accent-2: #38bdf8;
+  --accent-2-tint: #112a3d;
+  --accent-ink: #041312;
+  --ok: #4ade80;
+  --ok-tint: #102a1c;
+  --warn: #fbbf24;
+  --warn-tint: #2e2410;
+  --crit: #fb7185;
+  --crit-tint: #35141e;
+  --shadow-lift: 0 20px 50px rgba(0, 0, 0, 0.5);
+}
+
+.px-icon-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.px-shell.rail-collapsed {
+  --rail: 56px;
+}
+.px-shell.rail-collapsed .px-brand > span:first-of-type,
+.px-shell.rail-collapsed .px-brand-tag,
+.px-shell.rail-collapsed .px-nav .tab span,
+.px-shell.rail-collapsed .px-tree-head,
+.px-shell.rail-collapsed .px-tree {
+  display: none;
+}
+.px-shell.rail-collapsed .px-brand,
+.px-shell.rail-collapsed .px-nav .tab {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
 *, *::before, *::after { box-sizing: border-box; }
 
 html, body {

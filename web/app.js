@@ -57,8 +57,31 @@ const opticsJitterHistory = new Map();
 let optPlayer = null;
 const DEFAULT_OPTICS_CAL = { exposure: 0, brightness: 100, contrast: 100, saturation: 100, ir_mode: 'auto', wdr: false, hdr: false };
 
+let liveEnhHandle = null;
+let camCanvasHandle = null;
+let mapCanvasHandle = null;
+let liveAudioEnabled = localStorage.getItem('rcam_live_audio') === '1';
 const EVENT_LABELS = {
   motion: 'Motion',
+  person: 'Person',
+  vehicle: 'Vehicle',
+  plate: 'License plate',
+  face: 'Face',
+  pet: 'Pet',
+  package: 'Package',
+  doorbell_ring: 'Doorbell ring',
+  intrusion: 'Intrusion',
+  loitering: 'Loitering',
+  crowd: 'Crowd',
+  vacancy: 'Vacancy',
+  smoke: 'Smoke / fire',
+  audio_alarm: 'Audio alarm',
+  glass_break: 'Glass break',
+  bark: 'Bark',
+  cry: 'Cry',
+  tamper: 'Tamper',
+  pir: 'PIR',
+  deterrence: 'Deterrence',
   camera_lost: 'Camera lost',
   camera_resumed: 'Camera resumed',
   camera_enabled: 'Recording on',
@@ -67,6 +90,24 @@ const EVENT_LABELS = {
 };
 const TRIGGER_LABELS = {
   motion: 'Motion detected',
+  person: 'Person detected',
+  vehicle: 'Vehicle detected',
+  plate: 'License plate',
+  face: 'Face detected',
+  pet: 'Pet detected',
+  package: 'Package detected',
+  doorbell_ring: 'Doorbell ring',
+  intrusion: 'Intrusion',
+  loitering: 'Loitering',
+  crowd: 'Crowd',
+  vacancy: 'Vacancy',
+  smoke: 'Smoke / fire',
+  audio_alarm: 'Audio alarm',
+  glass_break: 'Glass break',
+  bark: 'Bark',
+  cry: 'Cry',
+  tamper: 'Tamper',
+  pir: 'PIR',
   camera_lost: 'Camera lost',
   camera_resumed: 'Camera resumed',
   camera_enabled: 'Camera enabled',
@@ -79,9 +120,21 @@ const RULE_ACTION_TYPES = [
   ['snapshot', 'Snapshot'],
   ['notify', 'Send notification'],
   ['webhook', 'Call webhook'],
+  ['siren', 'Trigger siren'],
+  ['spotlight', 'Trigger spotlight'],
+  ['ptz_preset', 'Go to PTZ preset'],
 ];
 const NOTIF_KIND_LABELS = {
   motion: 'Motion detected',
+  person: 'Person detected',
+  vehicle: 'Vehicle detected',
+  pet: 'Pet detected',
+  package: 'Package detected',
+  doorbell_ring: 'Doorbell ring',
+  audio_alarm: 'Audio alarm',
+  glass_break: 'Glass break',
+  bark: 'Bark detected',
+  cry: 'Cry detected',
   camera_lost: 'Camera lost',
   camera_resumed: 'Camera resumed',
   camera_enabled: 'Camera enabled',
@@ -90,6 +143,7 @@ const NOTIF_KIND_LABELS = {
 };
 const NOTIF_KINDS = Object.keys(NOTIF_KIND_LABELS);
 const TAB_CAPS = {
+  cases: 'manage_cameras',
   cameras: 'manage_cameras',
   rules: 'manage_rules',
   notifications: 'manage_system',
@@ -98,7 +152,7 @@ const TAB_CAPS = {
   logs: 'manage_system',
   system: 'manage_system',
 };
-const ANALYTICS_KINDS = ['person', 'vehicle', 'plate', 'face', 'intrusion', 'loitering', 'crowd', 'vacancy', 'smoke', 'analytics'];
+const ANALYTICS_KINDS = ['person', 'vehicle', 'plate', 'face', 'pet', 'package', 'doorbell_ring', 'intrusion', 'loitering', 'crowd', 'vacancy', 'smoke', 'audio_alarm', 'glass_break', 'bark', 'cry', 'analytics'];
 
 const can = (cap) => !!(currentUser && (currentUser.capabilities || []).includes(cap));
 function camName(id) {
@@ -146,6 +200,15 @@ function showLogin() {
   if (alertTimer) { clearInterval(alertTimer); alertTimer = null; }
   if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
   if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+  if (window.RcamDash && window.RcamDash.closeProfileModal) window.RcamDash.closeProfileModal();
+  if (window.RcamPlayback && window.RcamPlayback.cleanup) window.RcamPlayback.cleanup();
+  if (liveEnhHandle && liveEnhHandle.destroy) { liveEnhHandle.destroy(); liveEnhHandle = null; }
+  if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
+  if (mapCanvasHandle && mapCanvasHandle.destroy) { mapCanvasHandle.destroy(); mapCanvasHandle = null; }
+  if ($('#login-totp-wrap')) {
+    $('#login-totp-wrap').classList.add('hidden');
+    $('#login-totp').value = '';
+  }
 }
 
 let toastEl = null;
@@ -352,15 +415,29 @@ $('#login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   $('#login-error').classList.add('hidden');
   try {
+    const payload = { username: $('#username').value.trim(), password: $('#password').value };
+    const totpVal = $('#login-totp') ? $('#login-totp').value.trim() : '';
+    if (totpVal) payload.totp_code = totpVal;
     const res = await fetch('/api/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: $('#username').value.trim(), password: $('#password').value }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'login failed');
-    const { token: t } = await res.json();
-    localStorage.setItem('rcam_token', t);
+    const data = await res.json();
+    if (data && data.totp_required) {
+      const wrap = $('#login-totp-wrap');
+      if (wrap) wrap.classList.remove('hidden');
+      if ($('#login-totp')) $('#login-totp').focus();
+      $('#login-error').textContent = 'Enter your 6-digit authenticator or recovery code.';
+      $('#login-error').classList.remove('hidden');
+      return;
+    }
+    if (!data || !data.token) throw new Error('missing session token');
+    localStorage.setItem('rcam_token', data.token);
     $('#password').value = '';
+    if ($('#login-totp')) $('#login-totp').value = '';
+    if ($('#login-totp-wrap')) $('#login-totp-wrap').classList.add('hidden');
     await loadMeAndEnter();
   } catch (e) {
     $('#login-error').textContent = e.message;
@@ -374,8 +451,14 @@ $('#logout').addEventListener('click', () => {
 });
 
 const LOADERS = {
+  dashboard: () => window.RcamDash && window.RcamDash.loadDashboard($('#tab-dashboard')),
   live: () => { loadLive(); loadAlerts(); loadIo(); loadGroups(); loadLiveLayouts(); loadLiveModes(); },
-  recordings: loadRecordings,
+  recordings: () => {
+    if (window.RcamPlayback) window.RcamPlayback.loadRecordingsEnhanced($('#recordings-workbench'));
+    return loadRecordings();
+  },
+  detections: () => window.RcamPlayback && window.RcamPlayback.loadDetectionsTab($('#tab-detections')),
+  cases: () => window.RcamPlayback && window.RcamPlayback.loadCasesTab($('#tab-cases')),
   optics: loadOptics,
   cameras: loadCameras,
   events: loadEvents,
@@ -405,6 +488,7 @@ function switchTab(name) {
   renderCameraTree();
   renderStudyBanner();
 }
+window.switchTab = switchTab;
 
 document.querySelectorAll('.tab').forEach((btn) => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -417,6 +501,17 @@ async function enterApp(user) {
   $('#whoami').textContent = `${user.username} (${user.role})`;
   applyTabVisibility();
   applyDensityButtons();
+  if (window.RcamDash) window.RcamDash.init();
+  if (window.RcamPlayback) window.RcamPlayback.init();
+  if (window.RcamCanvas) {
+    window.RcamCanvas.init({ webhookPresetSelect: $('#webhook-preset'), webhookPresetValue: 'generic' });
+    if (!liveEnhHandle) {
+      liveEnhHandle = window.RcamCanvas.mountLiveEnhancements({
+        getSelectedCameraId: () => selectedCamId,
+        onAudioToggle: (on) => { liveAudioEnabled = !!on; if (activeTab === 'live') loadLive(); },
+      });
+    }
+  }
   await refreshCameraCache();
   if (!selectedCamId && camerasCache.length) selectedCamId = camerasCache[0].id;
   await Promise.allSettled([loadGroups(), loadStatusVitals(), loadOpticsData()]);
@@ -459,8 +554,14 @@ const MSE_CODECS = [
   'video/mp4;codecs="hvc1.1.6.L93.B0"',
   'video/mp4',
 ];
+const MSE_AV_CODECS = [
+  'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+  'video/mp4;codecs="avc1.640028,mp4a.40.2"',
+  'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+  ...MSE_CODECS,
+];
 
-async function connectLive(video, camId, stream) {
+async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled) {
   const ms = new MediaSource();
   video.src = URL.createObjectURL(ms);
   let sourceBuffer = null;
@@ -476,14 +577,24 @@ async function connectLive(video, camId, stream) {
   const isClosed = () => closed;
 
   ms.addEventListener('sourceopen', async () => {
-    for (const codec of MSE_CODECS) {
+    const codecs = allowAudio ? MSE_AV_CODECS : MSE_CODECS;
+    for (const codec of codecs) {
       if (window.MediaSource.isTypeSupported(codec)) {
         try { sourceBuffer = ms.addSourceBuffer(codec); break; } catch (e) { sourceBuffer = null; }
       }
     }
     if (!sourceBuffer) { markTileError(camId, 'codec unsupported'); stop(); return; }
+    if (allowAudio) {
+      sourceBuffer.addEventListener('error', () => {
+        if (!closed) { stop(); connectLive(video, camId, stream, false); }
+      }, { once: true });
+    }
     try {
-      const res = await fetch('/api/cameras/' + camId + '/live' + (stream ? '?stream=' + stream : ''), {
+      const qs = new URLSearchParams();
+      if (stream) qs.set('stream', stream);
+      if (allowAudio) qs.set('audio', '1');
+      const query = qs.toString();
+      const res = await fetch('/api/cameras/' + camId + '/live' + (query ? '?' + query : ''), {
         headers: { Authorization: 'Bearer ' + token() },
       });
       if (!res.ok || !res.body) throw new Error('live stream HTTP ' + res.status);
@@ -707,6 +818,7 @@ function renderLiveTiles(cams, seq) {
     grid.appendChild(tile);
     connectLive(video, cam.id, chosenStream).catch((e) => markTileError(cam.id, e.message));
   }
+  if (liveEnhHandle && liveEnhHandle.refresh) liveEnhHandle.refresh();
 }
 
 async function renderAlertLayout(layout, seq) {
@@ -794,8 +906,11 @@ async function loadAlerts() {
   try { events = await (await api('/api/events?limit=30')).json(); } catch (e) { return; }
   const list = $('#alert-list');
   if (!events.length) { list.innerHTML = '<p class="hint">No events yet.</p>'; return; }
+  const motionNow = new Set();
+  const cutoff = Date.now() - 15000;
   list.innerHTML = '';
   for (const ev of events) {
+    if (ev.kind === 'motion' && Date.parse(ev.created_at) >= cutoff) motionNow.add(ev.camera_id);
     const item = document.createElement('div');
     item.className = 'alert-item ' + String(ev.kind).replace(/[^a-z0-9_]/gi, '');
     item.innerHTML = '<div class="a-top"><span class="a-kind"></span><span class="a-time"></span></div>' +
@@ -805,6 +920,11 @@ async function loadAlerts() {
     item.querySelector('.card-meta').textContent = camName(ev.camera_id);
     if (ev.detail) item.querySelector('.a-detail').textContent = ev.detail;
     list.appendChild(item);
+  }
+  if (window.RcamCanvas && window.RcamCanvas.markTileMotion) {
+    document.querySelectorAll('#live-grid .tile[data-cam]').forEach((t) => {
+      window.RcamCanvas.markTileMotion(t.dataset.cam, motionNow.has(t.dataset.cam));
+    });
   }
 }
 
@@ -1157,7 +1277,7 @@ function updatePlayerMeta() {
   if (ab) ab.classList.toggle('hidden', !currentRec.archived);
   $('#rec-lock').textContent = currentRec.locked ? 'Unlock' : 'Lock';
   const dl = $('#rec-download');
-  dl.href = '/' + currentRec.path;
+  dl.href = currentRec.media_url || ('/' + currentRec.path);
   dl.download = currentRec.path.split('/').pop() || 'recording.mp4';
   $('#rec-delete').classList.toggle('hidden', !can('manage_cameras'));
 }
@@ -1273,7 +1393,7 @@ async function openPlayer(rec) {
   $('#player-panel').classList.remove('hidden');
   const v = $('#rec-player');
   v.pause();
-  v.src = '/' + rec.path;
+  v.src = rec.media_url || ('/' + rec.path);
   v.playbackRate = Number($('#rec-speed').value) || 1;
   v.load();
   tlZoom = 1;
@@ -1795,6 +1915,9 @@ function describeAction(a) {
     case 'snapshot': return `snapshot ${camName(a.camera_id)}`;
     case 'notify': return `notify${a.message ? ` "${a.message}"` : ''}`;
     case 'webhook': return `webhook ${a.url || ''}`;
+    case 'siren': return `siren ${camName(a.camera_id)} (${a.duration_seconds ?? 15}s)`;
+    case 'spotlight': return `spotlight ${camName(a.camera_id)} (${a.duration_seconds ?? 15}s)`;
+    case 'ptz_preset': return `PTZ preset #${a.preset_id ?? '?'} on ${camName(a.camera_id)}`;
     default: return a.type;
   }
 }
@@ -1844,6 +1967,9 @@ function ruleCard(r) {
 
 async function loadRules() {
   await refreshCameraCache();
+  if (window.RcamCanvas && $('#rule-builder-mount')) {
+    window.RcamCanvas.mountRuleBuilder($('#rule-builder-mount'), null, () => loadRules());
+  }
   let rules;
   try { rules = await (await api('/api/rules')).json(); } catch (e) {
     if (e.message !== 'unauthorized') setStatus('#rule-status', e.message, 'err');
@@ -1856,6 +1982,12 @@ async function loadRules() {
 }
 
 function editRule(r) {
+  const needsBuilder = (r.actions || []).some((a) => ['siren', 'spotlight', 'ptz_preset'].includes(a.type));
+  if (needsBuilder && window.RcamCanvas && $('#rule-builder-mount')) {
+    window.RcamCanvas.mountRuleBuilder($('#rule-builder-mount'), r, () => loadRules());
+    $('#rule-builder-mount').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
   $('#rule-id').value = r.id;
   $('#rule-name').value = r.name;
   $('#rule-enabled').checked = r.enabled;
@@ -2064,6 +2196,7 @@ function renderWebhooks(webhooks) {
       $('#webhook-id').value = w.id;
       $('#webhook-name').value = w.name;
       $('#webhook-url').value = w.url;
+      if ($('#webhook-preset')) $('#webhook-preset').value = w.preset || 'generic';
       $('#webhook-enabled').checked = w.enabled;
       $('#webhook-save').textContent = 'Save webhook';
       $('#webhook-cancel').classList.remove('hidden');
@@ -2089,6 +2222,7 @@ function renderWebhooks(webhooks) {
 function resetWebhookForm() {
   $('#webhook-form').reset();
   $('#webhook-id').value = '';
+  if ($('#webhook-preset')) $('#webhook-preset').value = 'generic';
   $('#webhook-enabled').checked = true;
   $('#webhook-save').textContent = 'Add webhook';
   $('#webhook-cancel').classList.add('hidden');
@@ -2108,6 +2242,7 @@ $('#webhook-form').addEventListener('submit', async (ev) => {
   const body = {
     name: $('#webhook-name').value.trim(),
     url: $('#webhook-url').value.trim(),
+    preset: ($('#webhook-preset') && $('#webhook-preset').value) || 'generic',
     enabled: $('#webhook-enabled').checked,
   };
   try {
@@ -2742,6 +2877,9 @@ $('#live-mode').addEventListener('change', async () => {
 let editingMaskId = null;
 
 function resetManagePanel() {
+  if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
+  if ($('#cm-canvas-editor')) $('#cm-canvas-editor').innerHTML = '';
+  if ($('#cm-hardware-host')) $('#cm-hardware-host').innerHTML = '';
   manageCamId = null;
   editingMaskId = null;
   const panel = $('#cam-manage');
@@ -3173,6 +3311,13 @@ async function openManage(c) {
   }
   $('#cm-ptz-track').checked = !!c.ptz_auto_track;
   panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
+  if (window.RcamCanvas && $('#cm-canvas-editor')) {
+    camCanvasHandle = window.RcamCanvas.mountCameraCanvasEditor(c.id, $('#cm-canvas-editor'));
+  }
+  if (window.RcamDash && $('#cm-hardware-host')) {
+    window.RcamDash.loadHardwarePanel(c.id, $('#cm-hardware-host'));
+  }
   await Promise.all([
     loadManageMasks(),
     loadManagePresets().then(() => loadManagePatrols()),
@@ -4359,6 +4504,12 @@ async function loadMaps() {
   renderMapSiteList();
   populateMapSiteSelect();
   await refreshMapFloors();
+  if (mapCanvasHandle && mapCanvasHandle.destroy) { mapCanvasHandle.destroy(); mapCanvasHandle = null; }
+  if (window.RcamCanvas && $('#map-canvas-editor')) {
+    mapCanvasHandle = window.RcamCanvas.mountFloorPlanEditor($('#map-canvas-editor'), {
+      onOpenLive: (camId) => { selectCamera(camId); switchTab('live'); },
+    });
+  }
 }
 
 $('#ms-add').addEventListener('click', async () => {
@@ -4557,6 +4708,7 @@ function selectCamera(camId) {
   });
   renderCameraTree();
   renderStudyBanner();
+  if (liveEnhHandle && liveEnhHandle.refreshPtz) liveEnhHandle.refreshPtz();
   if (activeTab === 'optics') {
     const sel = $('#opt-cam');
     if (sel) sel.value = camId;

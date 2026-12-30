@@ -13,7 +13,7 @@ use crate::media;
 use crate::notify::{self, NotificationPayload};
 use crate::schedule;
 
-pub const CAMERA_EVENT_KINDS: [&str; 20] = [
+pub const CAMERA_EVENT_KINDS: [&str; 27] = [
     "motion",
     "camera_lost",
     "camera_resumed",
@@ -25,6 +25,8 @@ pub const CAMERA_EVENT_KINDS: [&str; 20] = [
     "io_output",
     "person",
     "vehicle",
+    "pet",
+    "package",
     "plate",
     "face",
     "intrusion",
@@ -32,6 +34,11 @@ pub const CAMERA_EVENT_KINDS: [&str; 20] = [
     "crowd",
     "vacancy",
     "smoke",
+    "doorbell_ring",
+    "audio_alarm",
+    "glass_break",
+    "bark",
+    "cry",
     "analytics",
     "edge",
 ];
@@ -132,6 +139,7 @@ pub fn validate_rule(conn: &Connection, input: &RuleInput) -> Result<ValidatedRu
             duration_seconds: None,
             url: None,
             message: None,
+            preset_id: a.preset_id,
         };
         match kind.as_str() {
             "record" => {
@@ -182,6 +190,40 @@ pub fn validate_rule(conn: &Connection, input: &RuleInput) -> Result<ValidatedRu
                     return Err("webhook action requires a valid http(s) url".into());
                 }
                 out.url = Some(url.to_string());
+            }
+            "siren" | "spotlight" => {
+                let cam = out
+                    .camera_id
+                    .clone()
+                    .ok_or_else(|| format!("{} action requires camera_id", a.action_type))?;
+                if !camera_exists(conn, &cam) {
+                    return Err(format!("{}: unknown camera {cam}", a.action_type));
+                }
+                let dur = a.duration_seconds.unwrap_or(15);
+                if !(0..=600).contains(&dur) {
+                    return Err("deterrence duration_seconds must be 0..=600".into());
+                }
+                out.duration_seconds = Some(dur);
+            }
+            "ptz_preset" => {
+                let cam = out
+                    .camera_id
+                    .clone()
+                    .ok_or("ptz_preset action requires camera_id")?;
+                if !camera_exists(conn, &cam) {
+                    return Err(format!("ptz_preset: unknown camera {cam}"));
+                }
+                let pid = out.preset_id.unwrap_or(0);
+                if pid <= 0 {
+                    return Err("ptz_preset action requires positive preset_id".into());
+                }
+                let preset_ok = crate::cam_ops::get_preset(conn, pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.camera_id == cam);
+                if !preset_ok {
+                    return Err(format!("ptz_preset: preset {pid} not found for {cam}"));
+                }
             }
             _ => return Err(format!("unknown action type: {}", a.action_type)),
         }
@@ -577,6 +619,76 @@ impl WorkerState {
                     }
                 });
             }
+            "siren" | "spotlight" => {
+                let Some(cam_id) = action.camera_id.clone() else {
+                    return;
+                };
+                let kind = action.action_type.clone();
+                let dur = action.duration_seconds.unwrap_or(15).clamp(0, 600) as u64;
+                let app2 = app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        crate::hardware_ops::trigger_deterrence_action(app2, &cam_id, &kind, dur)
+                            .await
+                    {
+                        tracing::warn!("action rule {kind} failed for {cam_id}: {e}");
+                    }
+                });
+            }
+            "ptz_preset" => {
+                let (Some(cam_id), Some(pid)) = (action.camera_id.clone(), action.preset_id) else {
+                    return;
+                };
+                let app2 = app.clone();
+                tokio::spawn(async move {
+                    let loaded = {
+                        let conn = app2.db.lock().unwrap();
+                        let preset = crate::cam_ops::get_preset(&conn, pid).ok().flatten();
+                        let cam = db::get_camera(&conn, &cam_id).ok().flatten();
+                        preset.zip(cam)
+                    };
+                    let Some((preset, cam)) = loaded else {
+                        tracing::warn!("action rule ptz_preset {pid} missing for {cam_id}");
+                        return;
+                    };
+                    if preset.camera_id != cam.id {
+                        tracing::warn!(
+                            "action rule ptz_preset {pid} belongs to {}, not {cam_id}",
+                            preset.camera_id
+                        );
+                        return;
+                    }
+                    let ctx = match crate::cam_ops::resolve_ptz(&app2, &cam).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::warn!(
+                                "action rule ptz_preset resolve failed for {cam_id}: {e:?}"
+                            );
+                            return;
+                        }
+                    };
+                    let creds = ctx.creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+                    if let Err(e) = crate::onvif::ptz_goto_preset(
+                        &app2.http_no_redirect,
+                        &ctx.ptz_url,
+                        &ctx.profile,
+                        &preset.token,
+                        creds,
+                    )
+                    .await
+                    {
+                        tracing::warn!("action rule ptz_preset {pid} failed for {cam_id}: {e}");
+                    } else {
+                        let conn = app2.db.lock().unwrap();
+                        let _ = db::insert_event(
+                            &conn,
+                            &cam.id,
+                            "action_rule",
+                            Some(&format!("ptz_preset {pid} ({})", preset.name)),
+                        );
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -726,6 +838,7 @@ mod tests {
             duration_seconds: None,
             url: None,
             message: None,
+            preset_id: None,
         }
     }
 
@@ -773,6 +886,7 @@ mod tests {
                 duration_seconds: Some(0),
                 url: None,
                 message: None,
+                preset_id: None,
             }],
             schedule: None,
         };
@@ -793,6 +907,7 @@ mod tests {
                 duration_seconds: None,
                 url: Some("ftp://nope".into()),
                 message: None,
+                preset_id: None,
             }],
             schedule: None,
         };
@@ -813,6 +928,7 @@ mod tests {
                 duration_seconds: None,
                 url: None,
                 message: None,
+                preset_id: None,
             }],
             schedule: Some("0".repeat(336)),
         };
@@ -857,6 +973,7 @@ mod tests {
                 duration_seconds: None,
                 url: Some("https://example.com/hook".into()),
                 message: None,
+                preset_id: None,
             }],
             schedule: Some(String::new()),
         };

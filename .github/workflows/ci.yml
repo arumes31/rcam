@@ -43,6 +43,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: node --check web/app.js
       - run: node --check web/sw.js
+      - run: node --check web/dashboard-account.js
+      - run: node --check web/playback-cases.js
+      - run: node --check web/canvas-editors.js
+      - run: node web/dashboard-account.js
       - run: cargo test --locked
 
   docker-smoke:

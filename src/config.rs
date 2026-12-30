@@ -39,6 +39,9 @@ pub struct Config {
     /// Post-record time in seconds for motion-triggered recording (5..=300).
     #[serde(default = "default_post_record")]
     pub post_record_seconds: u64,
+    /// Allow unauthenticated access to `/recordings/*` (false = require Bearer or signed URL).
+    #[serde(default)]
+    pub public_recordings: bool,
 }
 
 fn default_listen() -> String {

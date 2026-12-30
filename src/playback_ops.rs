@@ -113,7 +113,7 @@ fn safe_download_name(name: &str) -> String {
         .collect()
 }
 
-async fn file_response(
+pub(crate) async fn file_response(
     path: &FsPath,
     headers: &HeaderMap,
     download_name: Option<&str>,
@@ -121,16 +121,25 @@ async fn file_response(
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|_| ApiError::NotFound("recording file not found".into()))?;
+    if !meta.is_file() {
+        return Err(ApiError::NotFound("recording file not found".into()));
+    }
     let len = meta.len();
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|e| ApiError::Internal(e.into()))?;
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_range(v, len));
-    let (status, start, end) = match range {
-        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+    let (status, start, end) = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        Some(raw) => match parse_range(raw, len) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .map_err(|e| ApiError::Internal(e.into()));
+            }
+        },
         None => (StatusCode::OK, 0, len.saturating_sub(1)),
     };
     let count = if len == 0 { 0 } else { end - start + 1 };
@@ -1074,12 +1083,18 @@ async fn start_merge(
         "recording_merge",
         Some(&format!("{name} from {} clips", recs.len())),
     );
+    let url = crate::totp::media_url_for(
+        &app.media_secret,
+        &rel,
+        chrono::Utc::now().timestamp(),
+        3600,
+    );
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "id": merged,
             "path": rel,
-            "url": format!("/recordings/{cam_id}/{name}"),
+            "url": url,
             "source_ids": req.recording_ids,
             "size": std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0),
         })),
@@ -1166,12 +1181,18 @@ async fn transcode_recording(
             rec.id
         )),
     );
+    let url = crate::totp::media_url_for(
+        &app.media_secret,
+        &rel,
+        chrono::Utc::now().timestamp(),
+        3600,
+    );
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "id": id,
             "path": rel,
-            "url": format!("/recordings/{}/{name}", rec.camera_id),
+            "url": url,
             "format": fmt,
             "video_codec": vcodec,
             "audio_codec": acodec,

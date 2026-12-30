@@ -31,11 +31,11 @@
 ## Features
 
 - **Ingest & Camera Support** — `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `http://`, `https://`, ONVIF Profile S discovery/PTZ/events, phone-as-camera ingest (`/livecam/{token}`), batch XLSX/CSV import & IP scan, camera groups, privacy masks, OSD overlays, and fisheye dewarp.
-- **PACS Workstation Live View** — Hanging-protocol grid densities (`Auto`, `1`, `2`, `5` hero+priors, `10`, `12`), up to 100-channel custom/group/alert/rotation layouts, live system vitals, selected-camera study banner, per-tile hover HUD (mute, main/sub switch, snapshot, record, zoom, fullscreen), interactive multi-floor maps, and I/O channels.
-- **Optical Diag & Calibration** — Live `ffprobe` stream matrix (codec, resolution, fps, bitrate, color space/HDR, GOP/keyframe interval, jitter, packet loss, `Pass`/`Marginal`/`Fail` grade), 16-step grayscale wedge, GOP bar, arrival jitter sparkline, and persisted browser calibration controls.
-- **Recording & Playback** — Continuous, 7×48 scheduled, and motion pre-buffer recording; dual sub-stream recording, edge SD sync, and time-lapse; playback with 0.5×–4× speed, frame step, zoomable timeline, bookmarks, image enhancement, clip merge, SHA-256 verification, transcode, watermarks, and Argon2id password-protected share links.
-- **Automation, Analytics & Alerts** — Event/schedule action rules with inbound/outbound webhooks, operational modes & geofencing, pluggable external HTTP analytics detector contract (objects, zones, faces, plates, counts), and SMTP/ntfy/SMS/webhook notifications.
-- **Security & Operations** — Multi-user RBAC (`admin`, `site_admin`, `manager`, `spectator`), per-camera 4-bit permissions, Argon2id, dual authorization (HTTP 202 elevation), LDAP/LDAPS, multi-site failover & migration, backup targets (`rsync`, WebDAV, S3, Azure), remote archive rules, and HTML/XLSX/syslog export.
+- **PACS Workstation Live View** — Light & dark reading-room themes, collapsible rail, keyboard shortcuts (`1–5`, `Space`, `J/K/L`, `F`, `?`), hanging-protocol grid densities (`Auto`, `1`, `2`, `5` hero+priors, `10`, `12`), drag-and-drop tile reorder, Fit/Fill & kiosk fullscreen, live audio (`?audio=1`) + push-to-talk, floating PTZ D-pad, motion highlight rings, up to 100-channel layouts, unified multi-site camera picker, interactive pan/zoom floor-plan editor with FOV cones, WebRTC/WHEP fallback to MSE, and I/O channels.
+- **Dashboard & Optical Diag** — System health KPIs (CPU/RAM/uptime, per-camera 24h usage & retention forecast, optional SMART disk health), live `ffprobe` stream matrix (`Pass`/`Marginal`/`Fail` grade), 16-step grayscale wedge, GOP bar, arrival jitter sparkline, hardware config (rotation, linked camera), ONVIF imaging settings, active deterrence (siren/spotlight/LED), and doorbell actions.
+- **Recording, Playback & Cases** — Continuous, 7×48 scheduled, and motion pre-buffer recording; dual sub-stream recording, edge SD sync, and time-lapse; calendar footage picker, 24h continuous multi-camera sync timeline (up to 4 cams) with cached 8×4 hover storyboard previews, 0.5×–16× speed, frame step, cross-segment In/Out trim, clip merge, SHA-256 verification, transcode, watermarks, Argon2id password-protected share links, and chain-of-custody incident cases with auto-locked clips and hash-chained audit export.
+- **Automation, Detections & Alerts** — Visual Alarm Manager rule builder (Trigger → Scope → Action, including `siren`, `spotlight`, and `ptz_preset`), operational modes & geofencing, detections gallery with 16×9 heatmap canvas, pluggable external HTTP analytics detector contract (person, vehicle, pet, package, plate, face, audio/glass/bark/cry, zones, tripwires, paintable 16×10 motion grid, size filters), and SMTP/ntfy/SMS/webhook notifications with Slack, Teams, Discord, and Home Assistant presets.
+- **Security & Operations** — Multi-user RBAC (`admin`, `site_admin`, `manager`, `spectator`), per-camera 4-bit permissions, Argon2id, RFC 6238 TOTP 2FA with pure-JS QR setup and single-use recovery codes, authenticated streaming `/recordings/*` (Bearer or HMAC-SHA256 signed URLs), self-service password change with session revocation, dual authorization (HTTP 202 elevation), LDAP/LDAPS, multi-site failover & migration, backup targets (`rsync`, WebDAV, S3, Azure), remote archive rules, and HTML/XLSX/syslog export.
 
 See the full item-by-item breakdown in [FEATURES.md][features].
 
@@ -156,12 +156,12 @@ Full endpoint list, external detector JSON contract, and module tree live in [do
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-node --check web/app.js
+for f in web/*.js; do node --check "$f"; done
 ```
 
 ## Security
 
-See [SECURITY.md][security] for reporting vulnerabilities and deployment hardening notes (notably terminating TLS at a reverse proxy and protecting `/recordings/*`).
+See [SECURITY.md][security] for reporting vulnerabilities and deployment hardening notes (notably terminating TLS at a reverse proxy; `/recordings/*` requires Bearer auth or signed URLs by default).
 
 ## Contributing
 

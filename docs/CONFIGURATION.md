@@ -23,6 +23,7 @@
 | `token_ttl_seconds` | `86400` | Bearer-token lifetime in seconds |
 | `pre_record_seconds` | `5` | Motion pre-record buffer in seconds (`5..=300`) |
 | `post_record_seconds` | `10` | Motion post-record tail in seconds (`5..=300`) |
+| `public_recordings` | `false` | When `false`, `/recordings/*` requires Bearer (`PRIV_PLAYBACK`) or HMAC-SHA256 signed URL (`?exp=&sig=`) |
 
 ## Roles & Per-Camera Permissions
 
@@ -39,7 +40,7 @@ Per-camera permissions use a 4-bit mask:
 - Record: `4`
 - Snapshot: `8`
 
-Passwords are hashed with Argon2id. Bearer tokens live in memory and are revocable per user. Users can also configure a 336-digit weekly activation schedule (`0`/`1`), an inactivity sign-out timeout, and optional LDAP/LDAPS fallback authentication.
+Passwords are hashed with Argon2id. Bearer tokens live in memory and are revocable per user; self-service password changes (`/api/me/password`) revoke all other sessions. Users can also enroll RFC 6238 TOTP two-factor authentication (`/api/me/totp/*`) with 8 single-use recovery codes, configure a 336-digit weekly activation schedule (`0`/`1`), an inactivity sign-out timeout, and optional LDAP/LDAPS fallback authentication.
 
 ## Recording Modes & Schedules
 
@@ -52,10 +53,10 @@ Passwords are hashed with Argon2id. Bearer tokens live in memory and are revocab
 
 ## Known Limitations
 
-- `/recordings/*` static segment files are currently unauthenticated — keep behind a trusted LAN or reverse proxy with authentication.
 - Deleting or migrating a camera removes database rows only; delete camera recording folders manually to reclaim disk space.
-- Live MSE playback assumes H.264 (browser H.265 MSE support varies).
-- Calibration sliders apply live CSS filters in the browser and persist settings in SQLite without sending ISP commands over ONVIF.
+- Live MSE playback assumes H.264 (browser H.265 MSE support varies); optional WebRTC/WHEP passthrough (`whep_url`) falls back to MSE with HTTP 501 when unset.
+- Optical Diag calibration sliders apply live CSS filters and persist in SQLite; hardware ISP parameters (brightness, contrast, saturation, sharpness, IR-cut, exposure, WDR) are sent over ONVIF via `/api/cameras/{id}/onvif/imaging`.
+- SMART disk health requires `smartctl` on the host/container (optional; degrades cleanly to an empty list when absent).
 - No app-level encryption at rest (use host/volume encryption such as LUKS/dm-crypt).
 - No native mobile/desktop binaries or hardware joystick support; NTP is delegated to the host.
 - Scale figures in `FEATURES.md` are architectural targets and have not been load-tested.

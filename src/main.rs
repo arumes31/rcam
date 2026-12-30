@@ -3,8 +3,12 @@ mod api;
 mod auth;
 mod automation;
 mod cam_ops;
+mod cases;
 mod config;
 mod db;
+mod hardware_ops;
+mod health;
+mod integrations;
 mod ldap;
 mod media;
 mod media_ops;
@@ -15,6 +19,8 @@ mod playback_ops;
 mod recorder;
 mod schedule;
 mod system_ops;
+mod timeline_ops;
+mod totp;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

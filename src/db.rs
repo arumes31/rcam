@@ -150,6 +150,14 @@ pub struct User {
     /// Optional LDAP distinguished name for directory-linked accounts.
     #[serde(default)]
     pub ldap_dn: String,
+    #[serde(default, skip_serializing)]
+    pub totp_secret: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
+    #[serde(default, skip_serializing)]
+    pub recovery_codes_json: String,
+    #[serde(default, skip_serializing)]
+    pub last_totp_step: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -193,6 +201,8 @@ pub struct RuleAction {
     pub url: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub preset_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +306,12 @@ pub struct Webhook {
     pub name: String,
     pub url: String,
     pub enabled: bool,
+    #[serde(default = "default_webhook_preset")]
+    pub preset: String,
+}
+
+fn default_webhook_preset() -> String {
+    "generic".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -678,9 +694,20 @@ pub fn open(path: &Path) -> Result<Connection> {
         ("activation_schedule", "TEXT NOT NULL DEFAULT ''"),
         ("inactivity_minutes", "INTEGER NOT NULL DEFAULT 0"),
         ("ldap_dn", "TEXT NOT NULL DEFAULT ''"),
+        ("totp_secret", "TEXT NOT NULL DEFAULT ''"),
+        ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("recovery_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("last_totp_step", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         ensure_column(&conn, "users", col, ddl)?;
     }
+    ensure_column(
+        &conn,
+        "notification_webhooks",
+        "preset",
+        "TEXT NOT NULL DEFAULT 'generic'",
+    )?;
+    crate::cases::init_schema(&conn)?;
     // Backfill event tokens for cameras created before token support.
     let missing: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM cameras WHERE event_token = ''")?;
@@ -723,6 +750,8 @@ fn seed_notification_rules(conn: &Connection) -> Result<()> {
         "io_input",
         "person",
         "vehicle",
+        "pet",
+        "package",
         "plate",
         "face",
         "intrusion",
@@ -730,6 +759,11 @@ fn seed_notification_rules(conn: &Connection) -> Result<()> {
         "crowd",
         "vacancy",
         "smoke",
+        "doorbell_ring",
+        "audio_alarm",
+        "glass_break",
+        "bark",
+        "cry",
         "analytics",
         "edge",
     ] {
@@ -1355,7 +1389,7 @@ pub fn file_mtime(path: &Path) -> Option<SystemTime> {
 
 // ---- users & permissions ----
 
-const USER_COLS: &str = "id, username, password_hash, role, enabled, created_at, activation_schedule, inactivity_minutes, ldap_dn";
+const USER_COLS: &str = "id, username, password_hash, role, enabled, created_at, activation_schedule, inactivity_minutes, ldap_dn, totp_secret, totp_enabled, recovery_codes_json, last_totp_step";
 
 fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
     Ok(User {
@@ -1368,7 +1402,33 @@ fn row_to_user(r: &rusqlite::Row) -> rusqlite::Result<User> {
         activation_schedule: r.get(6)?,
         inactivity_minutes: r.get(7)?,
         ldap_dn: r.get(8)?,
+        totp_secret: r.get(9)?,
+        totp_enabled: r.get::<_, i64>(10)? != 0,
+        recovery_codes_json: r.get(11)?,
+        last_totp_step: r.get(12)?,
     })
+}
+
+pub fn set_user_totp(
+    conn: &Connection,
+    id: i64,
+    secret: &str,
+    enabled: bool,
+    recovery_codes_json: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE users SET totp_secret = ?1, totp_enabled = ?2, recovery_codes_json = ?3 WHERE id = ?4",
+        params![secret, enabled as i64, recovery_codes_json, id],
+    )?;
+    Ok(())
+}
+
+pub fn set_user_last_totp_step(conn: &Connection, id: i64, step: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE users SET last_totp_step = ?1 WHERE id = ?2",
+        params![step, id],
+    )?;
+    Ok(())
 }
 
 pub fn count_users(conn: &Connection) -> Result<i64> {
@@ -1780,8 +1840,8 @@ pub fn set_sms_settings(conn: &Connection, cfg: &SmsSettings) -> Result<()> {
 }
 
 pub fn list_webhooks(conn: &Connection) -> Result<Vec<Webhook>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, url, enabled FROM notification_webhooks ORDER BY id")?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, url, enabled, preset FROM notification_webhooks ORDER BY id")?;
     let rows = stmt
         .query_map([], |r| {
             Ok(Webhook {
@@ -1789,6 +1849,7 @@ pub fn list_webhooks(conn: &Connection) -> Result<Vec<Webhook>> {
                 name: r.get(1)?,
                 url: r.get(2)?,
                 enabled: r.get::<_, i64>(3)? != 0,
+                preset: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1797,7 +1858,7 @@ pub fn list_webhooks(conn: &Connection) -> Result<Vec<Webhook>> {
 
 pub fn get_webhook(conn: &Connection, id: i64) -> Result<Option<Webhook>> {
     conn.query_row(
-        "SELECT id, name, url, enabled FROM notification_webhooks WHERE id = ?1",
+        "SELECT id, name, url, enabled, preset FROM notification_webhooks WHERE id = ?1",
         params![id],
         |r| {
             Ok(Webhook {
@@ -1805,6 +1866,7 @@ pub fn get_webhook(conn: &Connection, id: i64) -> Result<Option<Webhook>> {
                 name: r.get(1)?,
                 url: r.get(2)?,
                 enabled: r.get::<_, i64>(3)? != 0,
+                preset: r.get(4)?,
             })
         },
     )
@@ -1812,24 +1874,31 @@ pub fn get_webhook(conn: &Connection, id: i64) -> Result<Option<Webhook>> {
     .context("querying webhook")
 }
 
-pub fn insert_webhook(conn: &Connection, name: &str, url: &str, enabled: bool) -> Result<i64> {
+pub fn insert_webhook_preset(
+    conn: &Connection,
+    name: &str,
+    url: &str,
+    enabled: bool,
+    preset: &str,
+) -> Result<i64> {
     conn.execute(
-        "INSERT INTO notification_webhooks (name, url, enabled) VALUES (?1, ?2, ?3)",
-        params![name, url, enabled as i64],
+        "INSERT INTO notification_webhooks (name, url, enabled, preset) VALUES (?1, ?2, ?3, ?4)",
+        params![name, url, enabled as i64, preset],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
-pub fn update_webhook(
+pub fn update_webhook_preset(
     conn: &Connection,
     id: i64,
     name: &str,
     url: &str,
     enabled: bool,
+    preset: &str,
 ) -> Result<bool> {
     let n = conn.execute(
-        "UPDATE notification_webhooks SET name = ?1, url = ?2, enabled = ?3 WHERE id = ?4",
-        params![name, url, enabled as i64, id],
+        "UPDATE notification_webhooks SET name = ?1, url = ?2, enabled = ?3, preset = ?4 WHERE id = ?5",
+        params![name, url, enabled as i64, preset, id],
     )?;
     Ok(n > 0)
 }
@@ -2198,6 +2267,7 @@ mod tests {
             duration_seconds: None,
             url: None,
             message: None,
+            preset_id: None,
         }];
         let id = insert_rule(&c, "r1", true, 0, &triggers, &actions, None, "tok123").unwrap();
         let rule = get_rule(&c, id).unwrap().unwrap();
@@ -2235,11 +2305,16 @@ mod tests {
         set_push_settings(&c, &push).unwrap();
         assert_eq!(get_push_settings(&c).unwrap().url, push.url);
 
-        let wid = insert_webhook(&c, "hook", "https://example.com/h", true).unwrap();
+        let wid =
+            insert_webhook_preset(&c, "hook", "https://example.com/h", true, "generic").unwrap();
         assert_eq!(list_webhooks(&c).unwrap().len(), 1);
-        assert!(update_webhook(&c, wid, "hook2", "https://example.com/h2", false).unwrap());
+        assert!(
+            update_webhook_preset(&c, wid, "hook2", "https://example.com/h2", false, "slack")
+                .unwrap()
+        );
         let w = get_webhook(&c, wid).unwrap().unwrap();
         assert_eq!(w.name, "hook2");
+        assert_eq!(w.preset, "slack");
         assert!(!w.enabled);
         assert!(delete_webhook(&c, wid).unwrap());
 

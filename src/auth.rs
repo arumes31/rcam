@@ -177,15 +177,19 @@ impl TokenStore {
         tokens.get(token).map(|s| s.user_id)
     }
 
-    /// User id plus idle time since the previous request; refreshes
-    /// `last_seen` for inactivity auto sign-out.
-    pub fn user_for_idle(&self, token: &str) -> Option<(i64, Duration)> {
+    /// User id plus idle time since the previous request without refreshing
+    /// `last_seen`. Call [`Self::touch`] once the session passes auth checks.
+    pub fn peek_idle(&self, token: &str) -> Option<(i64, Duration)> {
         let mut tokens = self.tokens.lock().unwrap();
         tokens.retain(|_, s| s.issued.elapsed() < self.ttl);
-        let s = tokens.get_mut(token)?;
-        let idle = s.last_seen.elapsed();
-        s.last_seen = Instant::now();
-        Some((s.user_id, idle))
+        let s = tokens.get(token)?;
+        Some((s.user_id, s.last_seen.elapsed()))
+    }
+
+    pub fn touch(&self, token: &str) {
+        if let Some(s) = self.tokens.lock().unwrap().get_mut(token) {
+            s.last_seen = Instant::now();
+        }
     }
 
     pub fn revoke_user(&self, user_id: i64) {
@@ -434,31 +438,19 @@ fn enforce_dual_auth(
     )
 }
 
-/// Middleware: every `/api/*` route except `/api/login` and `/api/time`
-/// requires a valid bearer token and an enabled user. Static assets,
-/// `/hooks/*` (token-authenticated rule webhooks), `/share/*` and
-/// `/recordings/*` are exempt.
-///
-/// shortcut: /recordings/* (segment playback/download) is unauthenticated;
-/// put it behind a reverse proxy with auth, or tokenize URLs, before exposing
-/// beyond a trusted LAN.
-pub async fn require_auth(
-    State(app): State<std::sync::Arc<AppState>>,
-    mut req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let path = req.uri().path();
-    if !path.starts_with("/api/") || path == "/api/login" || path == "/api/time" {
-        return next.run(req).await;
-    }
-    let token = req
-        .headers()
+/// Validate a bearer token against enabled status, inactivity timeout, and
+/// activation schedule, refreshing `last_seen` only after all checks pass.
+pub(crate) fn authenticate_bearer(
+    app: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<AuthUser, (StatusCode, &'static str)> {
+    let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    let Some((user_id, idle)) = app.tokens.user_for_idle(token) else {
-        return unauthorized();
+    let Some((user_id, idle)) = app.tokens.peek_idle(token) else {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
     let user = {
         let conn = app.db.lock().unwrap();
@@ -466,7 +458,7 @@ pub async fn require_auth(
     };
     let Some(user) = user.filter(|u| u.enabled) else {
         app.tokens.revoke_user(user_id);
-        return unauthorized();
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
     if user.inactivity_minutes > 0
         && idle >= Duration::from_secs((user.inactivity_minutes as u64).saturating_mul(60))
@@ -479,26 +471,47 @@ pub async fn require_auth(
             "auto_logout_inactive",
             Some(&format!("idle {}s", idle.as_secs())),
         );
-        return json_error(
+        return Err((
             StatusCode::UNAUTHORIZED,
             "signed out automatically after inactivity",
-        );
+        ));
     }
     if !user.activation_schedule.trim().is_empty()
         && !crate::schedule::allowed_at(&user.activation_schedule, &chrono::Local::now())
     {
-        return json_error(
+        return Err((
             StatusCode::FORBIDDEN,
             "account is outside its activation schedule",
-        );
+        ));
     }
     let Some(role) = Role::parse(&user.role) else {
-        return unauthorized();
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
-    let auth_user = AuthUser {
+    app.tokens.touch(token);
+    Ok(AuthUser {
         id: user.id,
         username: user.username,
         role,
+    })
+}
+
+/// Middleware: every `/api/*` route except `/api/login` and `/api/time`
+/// requires a valid bearer token and an enabled user. Static assets,
+/// `/hooks/*` (token-authenticated rule webhooks), `/share/*` and
+/// `/recordings/*` (self-authenticated with Bearer, signed URL, or config)
+/// are exempt.
+pub async fn require_auth(
+    State(app): State<std::sync::Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if !path.starts_with("/api/") || path == "/api/login" || path == "/api/time" {
+        return next.run(req).await;
+    }
+    let auth_user = match authenticate_bearer(&app, req.headers()) {
+        Ok(u) => u,
+        Err((status, msg)) => return json_error(status, msg),
     };
     if let Some(action) = dual_action(req.method().as_str(), path)
         && let Some(resp) = enforce_dual_auth(&app, &auth_user, action, req.headers())
@@ -507,10 +520,6 @@ pub async fn require_auth(
     }
     req.extensions_mut().insert(auth_user);
     next.run(req).await
-}
-
-fn unauthorized() -> Response {
-    json_error(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 #[cfg(test)]

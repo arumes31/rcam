@@ -40,10 +40,16 @@ pub struct AppState {
     pub motion: Arc<MotionManager>,
     pub automation: automation::Automation,
     pub http: reqwest::Client,
+    /// HTTP client that refuses redirects (used for SSRF-sensitive outbound calls).
+    pub http_no_redirect: reqwest::Client,
+    /// Limits concurrent storyboard/trim ffmpeg jobs.
+    pub media_job_sem: Arc<tokio::sync::Semaphore>,
     /// Latest JPEG frame pushed per phone camera token.
     pub livecam_frames: Mutex<std::collections::HashMap<String, (Vec<u8>, std::time::Instant)>>,
     /// Active RTMP/RTMPS relays keyed by camera id.
     pub broadcasts: Mutex<std::collections::HashMap<String, crate::media_ops::Broadcast>>,
+    /// Persistent HMAC signing secret for `/recordings/*` signed media URLs.
+    pub media_secret: String,
 }
 
 impl AppState {
@@ -58,6 +64,18 @@ impl AppState {
             let hash = hash_password(&cfg.admin_password)?;
             db::insert_user(&conn, "admin", &hash, "admin", true)?;
         }
+        let media_secret = match db::get_setting(&conn, "media_signing_secret")? {
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                let s = format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                );
+                db::set_setting(&conn, "media_signing_secret", &s)?;
+                s
+            }
+        };
         let db = Arc::new(Mutex::new(conn));
         let (automation, rx) = automation::Automation::new();
         let trigger_tx = automation.sender();
@@ -75,6 +93,10 @@ impl AppState {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
+        let http_no_redirect = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok((
             Arc::new(AppState {
                 cfg,
@@ -84,8 +106,11 @@ impl AppState {
                 motion,
                 automation,
                 http,
+                http_no_redirect,
+                media_job_sem: Arc::new(tokio::sync::Semaphore::new(3)),
                 livecam_frames: Mutex::new(std::collections::HashMap::new()),
                 broadcasts: Mutex::new(std::collections::HashMap::new()),
+                media_secret,
             }),
             rx,
         ))
@@ -206,7 +231,8 @@ pub(crate) fn require_camera_access(
     Ok(())
 }
 
-/// Camera must exist and the caller's privilege mask must include `bit`.
+/// Camera must exist and the caller's privilege mask must include `bit`
+/// (or all bits when `bit == PRIV_ALL`).
 pub(crate) fn require_camera_priv(
     conn: &Connection,
     user: &AuthUser,
@@ -216,7 +242,13 @@ pub(crate) fn require_camera_priv(
     if db::get_camera(conn, camera_id)?.is_none() {
         return Err(ApiError::NotFound("camera not found".into()));
     }
-    if auth::privilege_for(conn, user, camera_id) & bit == 0 {
+    let mask = auth::privilege_for(conn, user, camera_id);
+    let ok = if bit == PRIV_ALL {
+        mask & PRIV_ALL == PRIV_ALL
+    } else {
+        mask & bit != 0
+    };
+    if !ok {
         return Err(ApiError::Forbidden(
             "insufficient privileges for this camera".into(),
         ));
@@ -226,6 +258,31 @@ pub(crate) fn require_camera_priv(
 
 pub(crate) fn valid_http_url(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://")) && (8..=500).contains(&url.len())
+}
+
+/// Blocks link-local, unspecified, and cloud metadata addresses while keeping
+/// LAN and loopback targets usable for local cameras and tests.
+pub(crate) fn is_blocked_metadata_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "metadata.google.internal" || h == "metadata" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+    }
+    false
 }
 
 pub(crate) fn mask_secret(s: &str) -> String {
@@ -261,6 +318,8 @@ struct LoginReq {
     #[serde(default)]
     username: Option<String>,
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 async fn login(
@@ -344,6 +403,56 @@ async fn login(
             "account is outside its activation schedule".into(),
         ));
     }
+    if user.totp_enabled {
+        let supplied = req.totp_code.as_deref().map(str::trim).unwrap_or("");
+        if supplied.is_empty() {
+            return Ok(Json(json!({ "totp_required": true })));
+        }
+        let now_s = chrono::Utc::now().timestamp();
+        let failed = {
+            let conn = app.db.lock().unwrap();
+            let Some(fresh) = db::get_user(&conn, user.id)? else {
+                return Err(ApiError::Unauthorized("invalid 2FA code".into()));
+            };
+            if !fresh.totp_enabled {
+                false
+            } else if let Some(step) =
+                crate::totp::verify_totp_step(&fresh.totp_secret, supplied, now_s)
+                && step > fresh.last_totp_step
+            {
+                let changed = conn.execute(
+                    "UPDATE users SET last_totp_step = ?1 WHERE id = ?2 AND last_totp_step < ?1",
+                    rusqlite::params![step, user.id],
+                )?;
+                changed != 1
+            } else {
+                let codes: Vec<String> =
+                    serde_json::from_str(&fresh.recovery_codes_json).unwrap_or_default();
+                let (matched, remaining) =
+                    crate::totp::verify_and_consume_recovery(&codes, supplied);
+                if matched {
+                    let rem_json = serde_json::to_string(&remaining)?;
+                    let changed = conn.execute(
+                        "UPDATE users SET recovery_codes_json = ?1 WHERE id = ?2 AND recovery_codes_json = ?3",
+                        rusqlite::params![rem_json, user.id, fresh.recovery_codes_json],
+                    )?;
+                    if changed == 1 {
+                        log_op(&conn, &user.username, "login_recovery_code_used", None);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    log_op(&conn, &user.username, "login_totp_failed", None);
+                    true
+                }
+            }
+        };
+        if failed {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return Err(ApiError::Unauthorized("invalid 2FA code".into()));
+        }
+    }
     let role = Role::parse(&user.role)
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("user has invalid role")))?;
     let token = app.tokens.issue(user.id);
@@ -376,13 +485,157 @@ async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn me(Extension(user): Extension<AuthUser>) -> Json<serde_json::Value> {
+async fn me(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> Json<serde_json::Value> {
+    let totp_enabled = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT totp_enabled FROM users WHERE id = ?1",
+            [user.id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
     Json(json!({
         "id": user.id,
         "username": user.username,
         "role": user.role.as_str(),
         "capabilities": user.role.capabilities(),
+        "totp_enabled": totp_enabled,
     }))
+}
+
+#[derive(serde::Deserialize)]
+struct PasswordChangeReq {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_my_password(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordChangeReq>,
+) -> ApiResult<StatusCode> {
+    if req.new_password.len() < 8 || req.new_password.len() > 256 {
+        return Err(bad("new password must be 8..=256 characters"));
+    }
+    let db_user = {
+        let conn = app.db.lock().unwrap();
+        db::get_user(&conn, user.id)?.ok_or_else(|| ApiError::NotFound("user not found".into()))?
+    };
+    if !auth::verify_password(&req.current_password, &db_user.password_hash) {
+        return Err(ApiError::Unauthorized(
+            "current password is incorrect".into(),
+        ));
+    }
+    let hash = hash_password(&req.new_password)?;
+    {
+        let conn = app.db.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            rusqlite::params![hash, user.id],
+        )?;
+        log_op(&conn, &user.username, "self_password_change", None);
+    }
+    if let Some(tok) = bearer(&headers) {
+        app.tokens.revoke_user_except(user.id, tok);
+    } else {
+        app.tokens.revoke_user(user.id);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn totp_setup(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let secret = crate::totp::generate_secret();
+    let uri = crate::totp::otpauth_uri(&user.username, &secret, "rcam");
+    let conn = app.db.lock().unwrap();
+    let db_user =
+        db::get_user(&conn, user.id)?.ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+    if db_user.totp_enabled {
+        return Err(bad("2FA is already enabled; disable it first"));
+    }
+    db::set_user_totp(&conn, user.id, &secret, false, "[]")?;
+    db::set_user_last_totp_step(&conn, user.id, 0)?;
+    log_op(&conn, &user.username, "totp_setup_started", None);
+    Ok(Json(json!({ "secret": secret, "otpauth_uri": uri })))
+}
+
+#[derive(serde::Deserialize)]
+struct TotpCodeReq {
+    code: String,
+}
+
+async fn totp_enable(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(req): Json<TotpCodeReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let now_s = chrono::Utc::now().timestamp();
+    let codes = crate::totp::generate_recovery_codes(8);
+    let codes_json = serde_json::to_string(&codes)?;
+    {
+        let conn = app.db.lock().unwrap();
+        let db_user = db::get_user(&conn, user.id)?
+            .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        if db_user.totp_enabled {
+            return Err(bad("2FA is already enabled; disable it first"));
+        }
+        if db_user.totp_secret.is_empty() {
+            return Err(bad("run /api/me/totp/setup first"));
+        }
+        let Some(step) =
+            crate::totp::verify_totp_step(&db_user.totp_secret, req.code.trim(), now_s)
+        else {
+            return Err(bad("invalid verification code"));
+        };
+        db::set_user_totp(&conn, user.id, &db_user.totp_secret, true, &codes_json)?;
+        db::set_user_last_totp_step(&conn, user.id, step)?;
+        log_op(&conn, &user.username, "totp_enabled", None);
+    }
+    Ok(Json(json!({ "enabled": true, "recovery_codes": codes })))
+}
+
+async fn totp_disable(
+    State(app): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Json(req): Json<TotpCodeReq>,
+) -> ApiResult<StatusCode> {
+    let now_s = chrono::Utc::now().timestamp();
+    let supplied = req.code.trim();
+    let failed = {
+        let conn = app.db.lock().unwrap();
+        let db_user = db::get_user(&conn, user.id)?
+            .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        if !db_user.totp_enabled {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        let totp_ok = crate::totp::verify_totp_step(&db_user.totp_secret, supplied, now_s)
+            .is_some_and(|step| step > db_user.last_totp_step);
+        let codes: Vec<String> =
+            serde_json::from_str(&db_user.recovery_codes_json).unwrap_or_default();
+        let (rec_ok, _) = crate::totp::verify_and_consume_recovery(&codes, supplied);
+        if totp_ok || rec_ok {
+            db::set_user_totp(&conn, user.id, "", false, "[]")?;
+            db::set_user_last_totp_step(&conn, user.id, 0)?;
+            log_op(&conn, &user.username, "totp_disabled", None);
+            false
+        } else {
+            true
+        }
+    };
+    if failed {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        return Err(ApiError::Unauthorized("invalid 2FA code".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- cameras ----
@@ -991,6 +1244,17 @@ async fn set_recording(
 struct StreamQuery {
     #[serde(default)]
     stream: Option<String>,
+    #[serde(default)]
+    audio: Option<String>,
+}
+
+fn append_rotation_vf(vf: Option<String>, rotation_deg: u16) -> Option<String> {
+    // Rotate before masks/OSD so coordinates drawn on the rotated preview align.
+    match (crate::hardware_ops::rotation_vf(rotation_deg), vf) {
+        (Some(rot), Some(base)) => Some(format!("{rot},{base}")),
+        (Some(rot), None) => Some(rot.to_string()),
+        (None, base) => base,
+    }
 }
 
 async fn snapshot(
@@ -1006,7 +1270,8 @@ async fn snapshot(
             .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
         let masks = crate::cam_ops::masks_for_camera(&conn, &id).unwrap_or_default();
         let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &id, 5);
-        let vf = crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active);
+        let rot = crate::hardware_ops::hardware_config_for(&conn, &id).rotation_deg;
+        let vf = append_rotation_vf(crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active), rot);
         (cam, vf)
     };
     let use_sub = q.stream.as_deref() == Some("sub");
@@ -1040,10 +1305,12 @@ async fn live(
             .ok_or_else(|| ApiError::NotFound("camera not found".into()))?;
         let masks = crate::cam_ops::masks_for_camera(&conn, &id).unwrap_or_default();
         let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &id, 5);
-        let vf = crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active);
+        let rot = crate::hardware_ops::hardware_config_for(&conn, &id).rotation_deg;
+        let vf = append_rotation_vf(crate::cam_ops::vf_for_camera(&cam, &masks, dyn_active), rot);
         (cam, vf)
     };
     let use_sub = q.stream.as_deref() == Some("sub");
+    let want_audio = matches!(q.audio.as_deref(), Some("1") | Some("true"));
     let url = if use_sub {
         cam.substream_url.as_deref().unwrap_or(&cam.rtsp_url)
     } else {
@@ -1054,11 +1321,21 @@ async fn live(
     if let Some(vf) = vf.as_deref() {
         args.extend(["-vf".into(), vf.to_string()]);
     }
+    args.extend(["-map".into(), "0:v:0".into()]);
+    if want_audio {
+        args.extend([
+            "-map".into(),
+            "0:a:0?".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "64k".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
     args.extend(
         [
-            "-map",
-            "0:v:0",
-            "-an",
             "-c:v",
             "copy",
             "-f",
@@ -1134,7 +1411,7 @@ async fn list_recordings(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Query(q): Query<RecordingQuery>,
-) -> ApiResult<Json<Vec<Recording>>> {
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
     let conn = app.db.lock().unwrap();
     if let Some(cam) = q.camera_id.as_deref() {
         require_camera_priv(&conn, &user, cam, PRIV_PLAYBACK)?;
@@ -1147,7 +1424,85 @@ async fn list_recordings(
             .filter(|r| auth::privilege_for(&conn, &user, &r.camera_id) & PRIV_PLAYBACK != 0)
             .collect()
     };
-    Ok(Json(visible))
+    let now_s = chrono::Utc::now().timestamp();
+    let enriched: Vec<serde_json::Value> = visible
+        .into_iter()
+        .filter_map(|r| {
+            let mut v = serde_json::to_value(&r).ok()?;
+            let url = crate::totp::media_url_for(&app.media_secret, &r.path, now_s, 3600);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("media_url".into(), serde_json::Value::String(url));
+            }
+            Some(v)
+        })
+        .collect();
+    Ok(Json(enriched))
+}
+
+#[derive(serde::Deserialize)]
+struct MediaSigQuery {
+    #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
+    sig: Option<String>,
+}
+
+async fn serve_recording(
+    State(app): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(subpath): Path<String>,
+    Query(q): Query<MediaSigQuery>,
+) -> ApiResult<Response> {
+    let rel = format!("recordings/{subpath}");
+    if !crate::playback_ops::safe_rel_path(&rel) {
+        return Err(bad("invalid recording path"));
+    }
+    let cam_seg = subpath.split('/').next().unwrap_or("");
+    if !app.cfg.public_recordings {
+        let now_s = chrono::Utc::now().timestamp();
+        let sig_ok = match (q.exp, q.sig.as_deref()) {
+            (Some(exp), Some(sig)) => {
+                crate::totp::verify_media_token(&app.media_secret, &rel, exp, sig, now_s)
+            }
+            _ => false,
+        };
+        if !sig_ok {
+            let user = auth::authenticate_bearer(&app, &headers).map_err(|(s, m)| {
+                if s == StatusCode::FORBIDDEN {
+                    ApiError::Forbidden(m.into())
+                } else {
+                    ApiError::Unauthorized(m.into())
+                }
+            })?;
+            let conn = app.db.lock().unwrap();
+            let rec_cam: Option<String> = conn
+                .query_row(
+                    "SELECT camera_id FROM recordings WHERE path = ?1",
+                    [&rel],
+                    |r| r.get(0),
+                )
+                .ok();
+            let target_cam = rec_cam.as_deref().unwrap_or(cam_seg);
+            if target_cam.is_empty() {
+                return Err(ApiError::Forbidden("insufficient privileges".into()));
+            }
+            if !user.role.unrestricted_cameras()
+                && auth::privilege_for(&conn, &user, target_cam) & PRIV_PLAYBACK == 0
+            {
+                return Err(ApiError::Forbidden(
+                    "insufficient privileges for this camera".into(),
+                ));
+            }
+        }
+    }
+    let base = std::fs::canonicalize(app.cfg.recordings_dir())
+        .map_err(|_| ApiError::NotFound("recording file not found".into()))?;
+    let full = std::fs::canonicalize(base.join(&subpath))
+        .map_err(|_| ApiError::NotFound("recording file not found".into()))?;
+    if !full.starts_with(&base) {
+        return Err(bad("invalid recording path"));
+    }
+    crate::playback_ops::file_response(&full, &headers, None).await
 }
 
 async fn delete_recording(
@@ -1174,6 +1529,7 @@ async fn delete_recording(
         rec.path
     };
     let _ = std::fs::remove_file(app.cfg.data_dir.join(&path));
+    crate::timeline_ops::remove_storyboard(&app.cfg.data_dir, id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1310,6 +1666,10 @@ async fn status(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let dir = app.cfg.recordings_dir();
+    let disk = tokio::task::spawn_blocking(move || dir_size(&dir))
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("disk usage task: {e}")))?;
     let conn = app.db.lock().unwrap();
     let cameras = db::list_cameras(&conn)?;
     let visible: Vec<&Camera> = cameras
@@ -1320,7 +1680,6 @@ async fn status(
         .collect();
     let recordings = db::list_recordings(&conn, None, 1)?;
     let events = db::list_events(&conn, None, 1)?;
-    let disk = dir_size(&app.cfg.recordings_dir());
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cameras": visible.iter().map(|c| json!({
@@ -1345,7 +1704,7 @@ fn count_events(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
 }
 
-fn dir_size(dir: &std::path::Path) -> u64 {
+pub(crate) fn dir_size(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1413,6 +1772,29 @@ async fn get_rule_handler(
         .ok_or_else(|| ApiError::NotFound("rule not found".into()))
 }
 
+fn require_rule_action_privs(
+    conn: &Connection,
+    user: &AuthUser,
+    actions: &[db::RuleAction],
+) -> ApiResult<()> {
+    for a in actions {
+        let Some(cam_id) = a.camera_id.as_deref() else {
+            continue;
+        };
+        match a.action_type.as_str() {
+            "siren" | "spotlight" => {
+                require_cap(user, user.role.can_manage_cameras(), "camera hardware")?;
+                require_camera_priv(conn, user, cam_id, PRIV_ALL)?;
+            }
+            "ptz_preset" => {
+                require_camera_priv(conn, user, cam_id, PRIV_LIVE)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn add_rule(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -1421,6 +1803,7 @@ async fn add_rule(
     require_cap(&user, user.role.can_manage_rules(), "action rules")?;
     let conn = app.db.lock().unwrap();
     let v = automation::validate_rule(&conn, &rule_input(body)).map_err(bad)?;
+    require_rule_action_privs(&conn, &user, &v.actions)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let id = db::insert_rule(
         &conn,
@@ -1450,6 +1833,7 @@ async fn update_rule_handler(
         return Err(ApiError::NotFound("rule not found".into()));
     }
     let v = automation::validate_rule(&conn, &rule_input(body)).map_err(bad)?;
+    require_rule_action_privs(&conn, &user, &v.actions)?;
     db::update_rule(
         &conn,
         id,
@@ -1527,6 +1911,12 @@ struct WebhookBody {
     url: String,
     #[serde(default = "yes")]
     enabled: bool,
+    #[serde(default = "default_webhook_preset_body")]
+    preset: String,
+}
+
+fn default_webhook_preset_body() -> String {
+    "generic".into()
 }
 
 fn validate_webhook_body(name: &str, url: &str) -> ApiResult<(String, String)> {
@@ -1537,6 +1927,10 @@ fn validate_webhook_body(name: &str, url: &str) -> ApiResult<(String, String)> {
     let url = url.trim();
     if !valid_http_url(url) {
         return Err(bad("webhook url must be an http(s) url (max 500 chars)"));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| bad("webhook url is invalid"))?;
+    if is_blocked_metadata_url(&parsed) {
+        return Err(bad("webhook url targets a blocked address"));
     }
     Ok((name.to_string(), url.to_string()))
 }
@@ -1732,8 +2126,12 @@ async fn add_webhook(
 ) -> ApiResult<(StatusCode, Json<Webhook>)> {
     require_cap(&user, user.role.can_manage_system(), "notifications")?;
     let (name, url) = validate_webhook_body(&req.name, &req.url)?;
+    let preset = req.preset.trim().to_ascii_lowercase();
+    if !crate::integrations::valid_webhook_preset(&preset) {
+        return Err(bad("unknown webhook preset"));
+    }
     let conn = app.db.lock().unwrap();
-    let id = db::insert_webhook(&conn, &name, &url, req.enabled)?;
+    let id = db::insert_webhook_preset(&conn, &name, &url, req.enabled, &preset)?;
     log_op(&conn, &user.username, "webhook_add", Some(&name));
     let wh = db::get_webhook(&conn, id)?
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("inserted webhook vanished")))?;
@@ -1748,8 +2146,12 @@ async fn update_webhook_handler(
 ) -> ApiResult<Json<Webhook>> {
     require_cap(&user, user.role.can_manage_system(), "notifications")?;
     let (name, url) = validate_webhook_body(&req.name, &req.url)?;
+    let preset = req.preset.trim().to_ascii_lowercase();
+    if !crate::integrations::valid_webhook_preset(&preset) {
+        return Err(bad("unknown webhook preset"));
+    }
     let conn = app.db.lock().unwrap();
-    if !db::update_webhook(&conn, id, &name, &url, req.enabled)? {
+    if !db::update_webhook_preset(&conn, id, &name, &url, req.enabled, &preset)? {
         return Err(ApiError::NotFound("webhook not found".into()));
     }
     log_op(&conn, &user.username, "webhook_update", Some(&name));
@@ -1787,13 +2189,18 @@ async fn test_webhook_handler(
         let conn = app.db.lock().unwrap();
         db::get_webhook(&conn, id)?.ok_or_else(|| ApiError::NotFound("webhook not found".into()))?
     };
+    let parsed = reqwest::Url::parse(&wh.url).map_err(|_| bad("invalid webhook URL"))?;
+    if is_blocked_metadata_url(&parsed) {
+        return Err(bad("webhook URL targets a blocked address"));
+    }
     let payload = json!({
         "event": "test",
         "source": "rcam",
         "webhook": wh.name,
         "timestamp": db::now(),
     });
-    match notify::send_webhook(&app.http, &wh.url, &payload).await {
+    let formatted = crate::integrations::format_webhook_payload(&wh.preset, &payload);
+    match notify::send_webhook(&app.http_no_redirect, &wh.url, &formatted).await {
         Ok(()) => {
             let conn = app.db.lock().unwrap();
             log_op(&conn, &user.username, "webhook_test", Some(&wh.name));
@@ -2258,7 +2665,9 @@ fn reconcile_once(app: &AppState) {
             let mode = desired_mode(cam, &local, app.recorder.override_active(&cam.id));
             let masks = crate::cam_ops::masks_for_camera(&conn, &cam.id).unwrap_or_default();
             let dyn_active = crate::cam_ops::dynamic_mask_active(&conn, &cam.id, 5);
-            let vf = crate::cam_ops::vf_for_camera(cam, &masks, dyn_active);
+            let rot = crate::hardware_ops::hardware_config_for(&conn, &cam.id).rotation_deg;
+            let vf =
+                append_rotation_vf(crate::cam_ops::vf_for_camera(cam, &masks, dyn_active), rot);
             let clip_seconds = (cam.clip_minutes.filter(|m| *m > 0).map(|m| (m * 60) as u32))
                 .unwrap_or(app.cfg.segment_seconds);
             let time_lapse_seconds = cam.time_lapse_seconds.filter(|n| *n > 0).map(|n| n as u64);
@@ -2293,6 +2702,7 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
     crate::cam_ops::spawn_worker(app.clone());
     crate::onvif::spawn_worker(app.clone());
     crate::media_ops::spawn_worker(app.clone());
+    crate::hardware_ops::spawn_worker(app.clone());
     crate::analytics::spawn_worker(app.clone());
     crate::system_ops::spawn_workers(app.clone());
 
@@ -2376,6 +2786,7 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
                     if std::fs::remove_file(app.cfg.data_dir.join(&r.path)).is_ok() {
                         deleted_files += 1;
                     }
+                    crate::timeline_ops::remove_storyboard(&app.cfg.data_dir, r.id);
                 }
                 match db::delete_recordings_by_id(&conn, &ids) {
                     Ok(n) => {
@@ -2393,11 +2804,14 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
 // ---- router ----
 
 pub fn router(app: Arc<AppState>) -> Router {
-    let recordings_serve = tower_http::services::ServeDir::new(app.cfg.recordings_dir());
     Router::new()
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/me/password", post(change_my_password))
+        .route("/api/me/totp/setup", post(totp_setup))
+        .route("/api/me/totp/enable", post(totp_enable))
+        .route("/api/me/totp/disable", post(totp_disable))
         .route("/api/cameras", get(list_cameras).post(add_camera))
         .route(
             "/api/cameras/{id}",
@@ -2454,16 +2868,24 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/logs", get(list_logs))
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/dashboard-account.js", get(dashboard_account_js))
+        .route("/playback-cases.js", get(playback_cases_js))
+        .route("/canvas-editors.js", get(canvas_editors_js))
         .route("/style.css", get(style_css))
         .route("/manifest.json", get(manifest_json))
         .route("/sw.js", get(service_worker))
         .route("/icon.svg", get(icon_svg))
-        .nest_service("/recordings", recordings_serve)
+        .route("/recordings/{*subpath}", get(serve_recording))
         .merge(crate::cam_ops::router())
         .merge(crate::media_ops::router())
         .merge(crate::playback_ops::router())
         .merge(crate::analytics::router())
         .merge(crate::system_ops::router())
+        .merge(crate::health::router())
+        .merge(crate::hardware_ops::router())
+        .merge(crate::cases::router())
+        .merge(crate::timeline_ops::router())
+        .merge(crate::integrations::router())
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             require_auth,
@@ -2473,6 +2895,9 @@ pub fn router(app: Arc<AppState>) -> Router {
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const DASHBOARD_ACCOUNT_JS: &str = include_str!("../web/dashboard-account.js");
+const PLAYBACK_CASES_JS: &str = include_str!("../web/playback-cases.js");
+const CANVAS_EDITORS_JS: &str = include_str!("../web/canvas-editors.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const MANIFEST_JSON: &str = include_str!("../web/manifest.json");
 const SERVICE_WORKER: &str = include_str!("../web/sw.js");
@@ -2489,6 +2914,27 @@ async fn app_js() -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "application/javascript")
         .body(Body::from(APP_JS))
+        .unwrap()
+}
+
+async fn dashboard_account_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(DASHBOARD_ACCOUNT_JS))
+        .unwrap()
+}
+
+async fn playback_cases_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(PLAYBACK_CASES_JS))
+        .unwrap()
+}
+
+async fn canvas_editors_js() -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/javascript")
+        .body(Body::from(CANVAS_EDITORS_JS))
         .unwrap()
 }
 
@@ -4519,5 +4965,353 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
         assert!(vdiag["calibrations"].get(&cam_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn phases5_8_backend_routes_and_auth() {
+        let t = test_app();
+        let admin = login(&t.router, "admin", "adminpass123").await;
+        let (s, cam) = send(
+            &t.router,
+            "POST",
+            "/api/cameras",
+            Some(&admin),
+            Some(json!({ "name": "Gate Cam", "rtsp_url": "rtsp://127.0.0.1:1/gate" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let cam_id = cam["id"].as_str().unwrap().to_string();
+
+        // Write a fake recording file and index it.
+        let rec_rel = format!("recordings/{cam_id}/20261230-100000.mp4");
+        let rec_full = t.dir.join(&rec_rel);
+        std::fs::create_dir_all(rec_full.parent().unwrap()).unwrap();
+        std::fs::write(&rec_full, b"0123456789abcdef").unwrap();
+        {
+            let conn = t.app.db.lock().unwrap();
+            assert!(
+                db::insert_recording(&conn, &cam_id, &rec_rel, 16, "2026-12-30T10:00:00Z").unwrap()
+            );
+        }
+
+        // /recordings/* is authenticated by default, accepts Bearer and signed URL, rejects bad sig.
+        let (s, _) = send(&t.router, "GET", &format!("/{rec_rel}"), None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = send(&t.router, "GET", &format!("/{rec_rel}"), Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, recs) = send(&t.router, "GET", "/api/recordings", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let rec_id = recs[0]["id"].as_i64().unwrap();
+        let media_url = recs[0]["media_url"].as_str().unwrap().to_string();
+        let (s, _) = send(&t.router, "GET", &media_url, None, None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(&t.router, "GET", &format!("{media_url}x"), None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // TOTP 2FA setup -> enable -> prompt -> verify -> replay block -> disable.
+        let (s, setup) = send(&t.router, "POST", "/api/me/totp/setup", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let secret = setup["secret"].as_str().unwrap().to_string();
+        let code = crate::totp::totp_at(&secret, chrono::Utc::now().timestamp()).unwrap();
+        let (s, en) = send(
+            &t.router,
+            "POST",
+            "/api/me/totp/enable",
+            Some(&admin),
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(en["recovery_codes"].as_array().unwrap().len(), 8);
+        let recovery = en["recovery_codes"][0].as_str().unwrap().to_string();
+        let recovery2 = en["recovery_codes"][1].as_str().unwrap().to_string();
+
+        // Setup/enable while already enrolled must be rejected without wiping active 2FA.
+        let (s, _) = send(&t.router, "POST", "/api/me/totp/setup", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/me/totp/enable",
+            Some(&admin),
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        let (s, prompt) = send(
+            &t.router,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "admin", "password": "adminpass123" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(prompt["totp_required"], true);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "admin", "password": "adminpass123", "totp_code": code })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "replayed TOTP must fail");
+        let (s, ok_rec) = send(
+            &t.router,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "admin", "password": "adminpass123", "totp_code": recovery })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(ok_rec["token"].is_string());
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/login",
+            None,
+            Some(json!({ "username": "admin", "password": "adminpass123", "totp_code": recovery })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "recovery code is single-use");
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/me/totp/disable",
+            Some(&admin),
+            Some(json!({ "code": code })),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::UNAUTHORIZED,
+            "replayed TOTP cannot disable 2FA"
+        );
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/me/totp/disable",
+            Some(&admin),
+            Some(json!({ "code": recovery2 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // Spectator without camera privileges is blocked from recordings and cases.
+        add_user(
+            &t.router,
+            &admin,
+            json!({ "username": "spec58", "password": "viewpass12", "role": "spectator" }),
+        )
+        .await;
+        let viewer = login(&t.router, "spec58", "viewpass12").await;
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            &format!("/{rec_rel}"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(&t.router, "GET", "/api/cases", Some(&viewer), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        // Unsatisfiable Range header returns 416.
+        let req416 = Request::builder()
+            .method("GET")
+            .uri(format!("/{rec_rel}"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+            .header(header::RANGE, "bytes=99999-100000")
+            .body(Body::empty())
+            .unwrap();
+        let res416 = t.router.clone().oneshot(req416).await.unwrap();
+        assert_eq!(res416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // Metadata/link-local SSRF guard blocks metadata IPs while allowing loopback.
+        assert!(is_blocked_metadata_url(
+            &reqwest::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()
+        ));
+        assert!(is_blocked_metadata_url(
+            &reqwest::Url::parse("http://[::]/").unwrap()
+        ));
+        assert!(!is_blocked_metadata_url(
+            &reqwest::Url::parse("http://127.0.0.1:8080/hook").unwrap()
+        ));
+
+        // Health, cases (auto-locking recordings), timeline (signed URLs), detections, hardware, webhooks, WebRTC fallback.
+        let (s, _) = send(&t.router, "GET", "/api/health/metrics", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, case_obj) = send(
+            &t.router,
+            "POST",
+            "/api/cases",
+            Some(&admin),
+            Some(json!({ "title": "Incident 1", "description": "Gate event" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let cid = case_obj["id"].as_i64().unwrap();
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            &format!("/api/cases/{cid}/items"),
+            Some(&admin),
+            Some(json!({ "item_type": "recording", "recording_id": rec_id, "note": "clip" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        {
+            let conn = t.app.db.lock().unwrap();
+            assert!(
+                db::get_recording(&conn, rec_id).unwrap().unwrap().locked,
+                "attaching a recording to a case must lock it"
+            );
+        }
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            &format!("/api/cases/{cid}"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, audit) = send(
+            &t.router,
+            "GET",
+            &format!("/api/cases/{cid}/audit"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(audit["valid"], true);
+
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            "/api/recordings/calendar?month=2026-12",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, tl) = send(
+            &t.router,
+            "GET",
+            &format!("/api/recordings/timeline?camera_ids={cam_id}&date=2026-12-30"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let tl_url = tl["tracks"][0]["segments"][0]["url"].as_str().unwrap();
+        assert!(tl_url.contains("?exp=") && tl_url.contains("&sig="));
+
+        // Siren duration preserved and validated.
+        let (s, rule_ok) = send(
+            &t.router,
+            "POST",
+            "/api/rules",
+            Some(&admin),
+            Some(json!({
+                "name": "siren42",
+                "rule_type": 0,
+                "triggers": [{ "camera_id": cam_id, "kind": "motion" }],
+                "actions": [{ "type": "siren", "camera_id": cam_id, "duration_seconds": 42 }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(rule_ok["actions"][0]["duration_seconds"], 42);
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/rules",
+            Some(&admin),
+            Some(json!({
+                "name": "sirenBad",
+                "rule_type": 0,
+                "triggers": [{ "camera_id": cam_id, "kind": "motion" }],
+                "actions": [{ "type": "siren", "camera_id": cam_id, "duration_seconds": 999 }]
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = send(&t.router, "GET", "/api/detections", Some(&admin), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            "/api/analytics/heatmap?days=7",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(
+            &t.router,
+            "GET",
+            "/api/analytics/summary?days=1",
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, _) = send(
+            &t.router,
+            "PUT",
+            &format!("/api/cameras/{cam_id}/hardware-config"),
+            Some(&admin),
+            Some(json!({ "rotation_deg": 90, "lens_role": "wide" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, db_res) = send(
+            &t.router,
+            "POST",
+            &format!("/api/cameras/{cam_id}/doorbell"),
+            Some(&admin),
+            Some(json!({ "action": "ring" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(db_res["action"], "ring");
+        let (s, rtc) = send(
+            &t.router,
+            "POST",
+            &format!("/api/cameras/{cam_id}/webrtc"),
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(rtc["fallback"], "mse");
+
+        let (s, wh) = send(
+            &t.router,
+            "POST",
+            "/api/notifications/webhooks",
+            Some(&admin),
+            Some(json!({ "name": "slack-test", "url": "https://example.com/hook", "preset": "slack" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(wh["preset"], "slack");
+        let (s, _) = send(
+            &t.router,
+            "POST",
+            "/api/notifications/webhooks",
+            Some(&admin),
+            Some(json!({ "name": "bad", "url": "https://example.com/hook", "preset": "unknown" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 }

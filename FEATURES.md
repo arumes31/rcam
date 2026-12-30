@@ -20,6 +20,10 @@ hosts without proprietary relays or device licenses.
 | 2 | Events: motion detection, event-triggered recording, event log, notifications (email/webhook/push), action rules, recording lock, multi-user RBAC | done |
 | 3 | Operations: PTZ, maps, batch import, dual recording, time-lapse, archive/backup (S3/rsync/WebDAV/Azure), syslog, share links, dual auth, LDAP, sites | done |
 | 4 | Analytics & utilities: external HTTP detector contract, face profiles, LPR, counting/reports, PWA, phone-as-camera ingest, diagnostics utilities | done |
+| 5 | Security & health: TOTP 2FA + recovery codes, self-service password change, authenticated HMAC-signed streaming `/recordings/*`, system health/SMART metrics | done |
+| 6 | Hardware & optics: per-camera hardware config (rotation, lens role, linked camera), ONVIF Imaging Settings, active deterrence (siren/spotlight/LED), doorbell & talkback | done |
+| 7 | Cases & timeline: chain-of-custody cases with SHA-256 hash-chained audit & manifest export, calendar picker, 24h multi-cam timeline, storyboards, cross-segment trim | done |
+| 8 | Integrations & workstation polish: webhook presets (Slack/Teams/Discord/Home Assistant), detections gallery + 16×9 heatmap, multi-site live proxy, WHEP fallback, canvas editors, dark/light PACS theme, collapsible rail, keyboard shortcuts | done |
 
 ## 1. Camera support
 
@@ -70,6 +74,8 @@ hosts without proprietary relays or device licenses.
 - [x] Retention by global storage cap (oldest unlocked recordings first); per-camera `quota_gb` enforced per camera
 - [x] Recording indexing/sync with filesystem — scanner indexes new segments; `POST /api/recordings/sync` reconciles DB with files (imports missing, drops orphans) and `POST /api/recordings/verify-all` checks hashes
 - [x] Recording encryption at rest — delegated to host/volume encryption (LUKS/dm-crypt); exports are protected with password-protected share links, authenticated downloads, and SHA-256 verification
+- [x] System health & storage forecasting — `GET /api/health/metrics` (CPU/RAM/uptime, disk usage, per-camera 24h bytes & estimated retention days, optional `smartctl` disk health)
+- [x] Per-camera hardware config, ONVIF imaging, deterrence & doorbell — `GET|PUT /api/cameras/{id}/hardware-config`, `GET|PUT /api/cameras/{id}/onvif/imaging`, `GET|POST /api/cameras/{id}/deterrence`, `POST /api/cameras/{id}/doorbell`, `POST /api/cameras/{id}/talkback` (audio upload ≤ 2 MiB)
 
 ## 4. Playback
 
@@ -84,6 +90,8 @@ hosts without proprietary relays or device licenses.
 - [x] Share links for external viewers — `GET|POST /api/share-links`, `DELETE /api/share-links/{id}`, public `/share/{token}` + `/meta` + `/media` with expiry, view limit, revoke, optional password (Argon2id)
 - [x] Watermarked downloads — `GET /api/recordings/{id}/download?watermark=1` burns camera name + timestamp via ffmpeg `drawtext`
 - [x] Zoomable timeline — zoom presets, Ctrl+wheel zoom, touch pinch-zoom, timeline recenters on playhead
+- [x] Calendar picker, 24h multi-camera sync timeline, storyboards & cross-segment trim — `GET /api/recordings/calendar`, `GET /api/recordings/timeline` (signed URLs, up to 8 tracks), cached 8×4 `GET /api/recordings/{id}/storyboard`, and `POST /api/recordings/trim`
+- [x] Case management & chain-of-custody — `GET|POST /api/cases`, `GET|PUT|DELETE /api/cases/{id}`, item attachments (auto-locks recordings), SHA-256 hash-chained audit trail (`/audit`), and signed manifest export (`/export`)
 
 ## 5. Video analytics / AI
 
@@ -98,7 +106,7 @@ hosts without proprietary relays or device licenses.
 ## 6. Notifications
 
 - [x] Email (SMTP none/STARTTLS/TLS, up to 10 recipients, snapshot attachments)
-- [x] Webhooks (outbound JSON POST with test endpoint)
+- [x] Webhooks (outbound JSON POST with test endpoint and presets: generic, Slack, Teams, Discord, Home Assistant)
 - [x] Push notifications (generic ntfy-compatible; optional bearer token)
 - [x] SMS — generic HTTP gateway URL + API key (masked on read, merged when blank), optional payload template and test endpoint (`GET /api/notifications`, `PUT /api/notifications/sms`, `POST /api/notifications/sms/test`); needs an external paid gateway
 - [x] Per-event customization, notification combining, muting schedules — per-kind notification rules with channel selection, combine window (`min_interval`), 336-digit mute schedule, and `{camera}/{event}/{time}/{detail}/{count}` templates
@@ -124,7 +132,9 @@ hosts without proprietary relays or device licenses.
 
 ## 10. Users & privileges
 
-- [x] Password login (Argon2id hashes), bearer tokens, logout, per-user session revocation
+- [x] Password login (Argon2id hashes), bearer tokens, logout, per-user session revocation, self-service password change (`/api/me/password`)
+- [x] TOTP two-factor authentication (RFC 6238) — pure-Rust setup/enable/disable (`/api/me/totp/*`), pure-JS SVG QR provisioning, replay-step protection, atomic consumption, and 8 single-use recovery codes
+- [x] Authenticated recording playback — `/recordings/*` requires Bearer (`PRIV_PLAYBACK`) or HMAC-SHA256 signed URL (`?exp=&sig=`) by default (`public_recordings = false`), streaming byte ranges with HTTP 416 handling
 - [x] Roles: admin / site_admin / manager / spectator, per-camera permissions (live/playback/record/snapshot)
 - [x] Account activation schedules, auto sign-out of inactive — per-user `activation_schedule` (336-digit 0/1 weekly schedule enforced at login/auth) and `inactivity_minutes` idle timeout
 - [x] Dual Authorization (supervisor elevation) — `GET|PUT /api/dual-auth/config`, `GET /api/dual-auth/requests`, `POST /api/dual-auth/requests/{id}/approve|reject`, `X-Dual-Auth` token; protected actions return HTTP 202 with a pending request token, requester cannot approve own request
@@ -143,7 +153,7 @@ hosts without proprietary relays or device licenses.
 
 ## 13. Clients
 
-- [x] Web UI (desktop + mobile browser)
+- [x] Web UI (desktop + mobile browser) — C06 Radiology PACS Precision light & dark reading-room themes, collapsible rail, keyboard shortcuts (`1–5`, `Space`, `J/K/L`, `F`, `?`), interactive `<canvas>` mask/zone/tripwire/motion-grid/floor-plan editors, floating PTZ D-pad, visual rule builder, detections gallery with 16×9 heatmap, and WebRTC/WHEP fallback to MSE
 - [n/a] Native mobile app — installable PWA (`/manifest.json`, `/sw.js`, `/icon.svg`) plus generic push (ntfy)
 - [x] Desktop client — covered by responsive web UI + installable PWA standalone window; no native Tauri wrapper
 - [x] Phone-as-camera ingest (`/livecam/{token}`) — tokenized page uploads JPEG frames to `/livecam/{token}/frame`; MJPEG stream at `/livecam/{token}/stream.mjpg`; manage links via `/api/cameras/{id}/livecam` and `/api/livecam/{id}`

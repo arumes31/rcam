@@ -2,8 +2,17 @@
 
 // rcam PWA service worker: caches the app shell only. API and media requests
 // always go to the network (never serve stale camera/auth data from cache).
-const CACHE = 'rcam-shell-v1';
-const SHELL = ['/', '/app.js', '/style.css', '/manifest.json', '/icon.svg'];
+const CACHE = 'rcam-shell-v2';
+const SHELL = [
+  '/',
+  '/app.js',
+  '/dashboard-account.js',
+  '/playback-cases.js',
+  '/canvas-editors.js',
+  '/style.css',
+  '/manifest.json',
+  '/icon.svg',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

@@ -304,6 +304,23 @@ pub fn dual_action(method: &str, path: &str) -> Option<&'static str> {
                 Some("config_change")
             }
         }
+        (Some("cameras"), 3) if segs[2] == "bulk" => Some("config_change"),
+        (Some("cameras"), 5) if segs[3] == "device" => Some("config_change"),
+        (Some("cameras"), 4) if segs[3] == "storage-policy" => Some("config_change"),
+        (Some("recordings"), 4) if segs[3] == "repair" && is("POST") => Some("config_change"),
+        (Some("analytics"), 3) if segs[2] == "retention" => Some("config_change"),
+        (Some("storage"), 4) if segs[2] == "retention" && segs[3] == "run" => {
+            Some("recording_delete")
+        }
+        (Some("storage"), 3) if segs[2] == "reclaim-orphans" => Some("recording_delete"),
+        (Some("storage"), _) if matches!(segs.get(2).copied(), Some("pools") | Some("volumes")) => {
+            Some("config_change")
+        }
+        (Some("schedules"), _) | (Some("maintenance-windows"), _) | (Some("integrations"), _) => {
+            Some("config_change")
+        }
+        (Some("system"), 4) if segs[2] == "config" => Some("config_change"),
+        (Some("security"), _) => Some("config_change"),
         (Some("modes"), _) | (Some("geofences"), _) => Some("config_change"),
         _ => None,
     }
@@ -443,12 +460,18 @@ fn enforce_dual_auth(
 pub(crate) fn authenticate_bearer(
     app: &AppState,
     headers: &axum::http::HeaderMap,
+    method: &str,
+    path: &str,
 ) -> std::result::Result<AuthUser, (StatusCode, &'static str)> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
+    if token.starts_with(crate::security_ops::API_KEY_PREFIX) {
+        let conn = app.db.lock().unwrap();
+        return crate::security_ops::authenticate_api_key(&conn, token, method, path);
+    }
     let Some((user_id, idle)) = app.tokens.peek_idle(token) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
@@ -487,12 +510,62 @@ pub(crate) fn authenticate_bearer(
     let Some(role) = Role::parse(&user.role) else {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     };
-    app.tokens.touch(token);
+    let is_background = headers
+        .get("x-rcam-background")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v, "1" | "true"));
+    if !is_background {
+        app.tokens.touch(token);
+    }
     Ok(AuthUser {
         id: user.id,
         username: user.username,
         role,
     })
+}
+
+fn client_ip(app: &AppState, req: &axum::extract::Request) -> Option<std::net::IpAddr> {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let trusted: Vec<_> = app
+        .cfg
+        .trusted_proxies
+        .iter()
+        .filter_map(|p| crate::security_ops::Cidr::parse(p).ok())
+        .collect();
+    crate::security_ops::resolve_client_ip(peer, req.headers(), &trusted)
+}
+
+fn with_security_headers(mut resp: Response, path: &str) -> Response {
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        axum::http::HeaderName::from_static("permissions-policy"),
+        axum::http::HeaderValue::from_static("camera=(self), microphone=(self), geolocation=()"),
+    );
+    let csp = if path.starts_with("/share/") || path.starts_with("/livecam/") {
+        "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'"
+    } else {
+        "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+    };
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(csp),
+    );
+    resp
 }
 
 /// Middleware: every `/api/*` route except `/api/login` and `/api/time`
@@ -505,21 +578,37 @@ pub async fn require_auth(
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    if !path.starts_with("/api/") || path == "/api/login" || path == "/api/time" {
-        return next.run(req).await;
+    let ip = client_ip(&app, &req);
+    req.extensions_mut()
+        .insert(crate::security_ops::ClientIp(ip));
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/")
+        || path.starts_with("/recordings/")
+        || path.starts_with("/snapshots/")
+        || path == "/metrics"
+    {
+        let denied = {
+            let conn = app.db.lock().unwrap();
+            crate::security_ops::access_guard().check_ip(&conn, ip)
+        };
+        if let Err((status, msg, _)) = denied {
+            return with_security_headers(json_error(status, &msg), &path);
+        }
     }
-    let auth_user = match authenticate_bearer(&app, req.headers()) {
+    if !path.starts_with("/api/") || path == "/api/login" || path == "/api/time" {
+        return with_security_headers(next.run(req).await, &path);
+    }
+    let auth_user = match authenticate_bearer(&app, req.headers(), req.method().as_str(), &path) {
         Ok(u) => u,
-        Err((status, msg)) => return json_error(status, msg),
+        Err((status, msg)) => return with_security_headers(json_error(status, msg), &path),
     };
-    if let Some(action) = dual_action(req.method().as_str(), path)
+    if let Some(action) = dual_action(req.method().as_str(), &path)
         && let Some(resp) = enforce_dual_auth(&app, &auth_user, action, req.headers())
     {
-        return resp;
+        return with_security_headers(resp, &path);
     }
     req.extensions_mut().insert(auth_user);
-    next.run(req).await
+    with_security_headers(next.run(req).await, &path)
 }
 
 #[cfg(test)]

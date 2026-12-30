@@ -708,6 +708,12 @@ pub fn open(path: &Path) -> Result<Connection> {
         "TEXT NOT NULL DEFAULT 'generic'",
     )?;
     crate::cases::init_schema(&conn)?;
+    crate::forensics::init_schema(&conn)?;
+    crate::live_ops::init_schema(&conn)?;
+    crate::storage_ops::init_schema(&conn)?;
+    crate::watchlists::init_schema(&conn)?;
+    crate::telemetry::init_schema(&conn)?;
+    crate::security_ops::init_schema(&conn)?;
     // Backfill event tokens for cameras created before token support.
     let missing: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id FROM cameras WHERE event_token = ''")?;
@@ -753,6 +759,9 @@ fn seed_notification_rules(conn: &Connection) -> Result<()> {
         "pet",
         "package",
         "plate",
+        "plate_block",
+        "plate_vip",
+        "plate_allow",
         "face",
         "intrusion",
         "loitering",
@@ -884,6 +893,14 @@ pub fn delete_camera(conn: &Connection, id: &str) -> Result<bool> {
         params![id],
     )?;
     conn.execute("DELETE FROM bookmarks WHERE camera_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM occupancy_areas WHERE camera_id = ?1",
+        params![id],
+    )?;
+    conn.execute(
+        "DELETE FROM camera_storage_policies WHERE camera_id = ?1",
+        params![id],
+    )?;
     Ok(n > 0)
 }
 
@@ -1282,29 +1299,6 @@ pub fn select_over_camera_quota(recordings: &[Recording], quotas: &[(String, i64
     ids
 }
 
-/// Pure decision function: oldest unlocked recordings whose total size exceeds
-/// `max_bytes`. Returns ids to delete (empty if within budget).
-pub fn select_over_budget(recordings: &[Recording], max_bytes: u64) -> Vec<i64> {
-    let total: u64 = recordings.iter().map(|r| r.size).sum();
-    if total <= max_bytes {
-        return Vec::new();
-    }
-    let mut overflow = total - max_bytes;
-    let mut ids = Vec::new();
-    // `recordings` is ordered oldest-first.
-    for r in recordings.iter().rev() {
-        if r.locked {
-            continue;
-        }
-        ids.push(r.id);
-        overflow = overflow.saturating_sub(r.size);
-        if overflow == 0 {
-            break;
-        }
-    }
-    ids
-}
-
 pub fn delete_recordings_by_id(conn: &Connection, ids: &[i64]) -> Result<u64> {
     let mut n = 0;
     for chunk in ids.chunks(400) {
@@ -1333,12 +1327,12 @@ pub fn insert_event(
     camera_id: &str,
     kind: &str,
     detail: Option<&str>,
-) -> Result<()> {
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO events (camera_id, kind, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![camera_id, kind, detail, now()],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 pub fn list_events(conn: &Connection, camera_id: Option<&str>, limit: i64) -> Result<Vec<Event>> {
@@ -1592,6 +1586,28 @@ pub fn set_permissions(conn: &Connection, user_id: i64, perms: &[Permission]) ->
         )?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Upsert one camera permission without disturbing the user's other grants.
+pub fn grant_permission(
+    conn: &Connection,
+    user_id: i64,
+    camera_id: &str,
+    privilege: u8,
+) -> Result<()> {
+    if privilege == 0 {
+        conn.execute(
+            "DELETE FROM camera_permissions WHERE user_id = ?1 AND camera_id = ?2",
+            params![user_id, camera_id],
+        )?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO camera_permissions (user_id, camera_id, privilege) VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id, camera_id) DO UPDATE SET privilege = excluded.privilege",
+        params![user_id, camera_id, privilege as i64],
+    )?;
     Ok(())
 }
 
@@ -1975,16 +1991,46 @@ pub fn log_system(
     action: &str,
     detail: Option<&str>,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO system_logs (at, username, action, detail) VALUES (?1, ?2, ?3, ?4)",
-        params![now(), username, action, detail],
-    )?;
-    Ok(())
+    log_system_from(conn, username, action, detail, "")
+}
+
+/// `log_system` with the client address. The row and its chain entry are
+/// written together; a savepoint also works inside a transaction.
+pub fn log_system_from(
+    conn: &Connection,
+    username: &str,
+    action: &str,
+    detail: Option<&str>,
+    ip: &str,
+) -> Result<()> {
+    conn.execute_batch("SAVEPOINT system_log")?;
+    let at = now();
+    let res = conn
+        .execute(
+            "INSERT INTO system_logs (at, username, action, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![at, username, action, detail],
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|_| {
+            let id = conn.last_insert_rowid();
+            let detail = detail.unwrap_or("");
+            crate::security_ops::append_log_chain(conn, id, username, action, detail, ip, &at)
+        });
+    conn.execute_batch(if res.is_ok() {
+        "RELEASE system_log"
+    } else {
+        "ROLLBACK TO system_log; RELEASE system_log"
+    })?;
+    res
 }
 
 /// Delete system log rows older than `cutoff` (RFC 3339); returns rows removed.
 pub fn delete_system_logs_before(conn: &Connection, cutoff: &str) -> Result<usize> {
-    Ok(conn.execute("DELETE FROM system_logs WHERE at < ?1", params![cutoff])?)
+    Ok(conn.execute(
+        "DELETE FROM system_logs WHERE at < ?1
+         AND id < COALESCE((SELECT MIN(id) FROM system_logs WHERE at >= ?1), 9223372036854775807)",
+        params![cutoff],
+    )?)
 }
 
 /// Keep only the newest `max_rows` system log rows; returns rows removed.
@@ -2171,18 +2217,6 @@ mod tests {
         ];
         let cutoffs = vec![("b".to_string(), 30)];
         assert_eq!(select_expired_by_age(&recs, now, 7, &cutoffs), vec![1]);
-    }
-
-    #[test]
-    fn over_budget_deletes_oldest_unlocked() {
-        let recs = vec![
-            rec(1, "a", 100, "2026-01-01T00:00:00+00:00", false),
-            rec(2, "a", 100, "2026-01-02T00:00:00+00:00", true),
-            rec(3, "a", 100, "2026-01-03T00:00:00+00:00", false),
-        ];
-        assert!(select_over_budget(&recs, 1000).is_empty());
-        let ids = select_over_budget(&recs, 150);
-        assert_eq!(ids, vec![3, 1]);
     }
 
     #[test]

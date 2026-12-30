@@ -752,6 +752,7 @@ pub async fn camera_event_hook(
         camera_id: cam.id.clone(),
         kind: kind.to_string(),
         detail: detail.clone(),
+        meta: None,
     });
     Ok(Json(json!({
         "ok": true,
@@ -823,6 +824,7 @@ pub fn spawn_worker(app: Arc<AppState>) {
                         camera_id: cam.id.clone(),
                         kind: "edge".into(),
                         detail: format!("Synced {copied} edge recording file(s)"),
+                        meta: None,
                     });
                 }
             }

@@ -841,6 +841,7 @@ async fn post_doorbell(
             camera_id: id.clone(),
             kind: "doorbell_ring".into(),
             detail: req.message.clone().unwrap_or_default(),
+            meta: None,
         });
     }
     if !url.is_empty() {

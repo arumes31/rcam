@@ -497,8 +497,7 @@ pub fn vf_for_camera(cam: &Camera, masks: &[PrivacyMask], dynamic_active: bool) 
     }
     let y2 = format!("{y}+{}", if cam.osd_show_name { 20 } else { 0 });
     if cam.osd_show_time {
-        let now = drawtext_escape(&Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
-        lines.push(format!("drawtext=text='{now}':x={x}:y={y2}:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.6"));
+        lines.push(format!("drawtext=text='%{{localtime\\:%Y-%m-%d %H\\:%M\\:%S}}':x={x}:y={y2}:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.6"));
     }
     let y3 = format!("{y2}+20");
     if cam.osd_show_position {
@@ -696,8 +695,12 @@ async fn update_layout(
     Json(req): Json<LayoutBody>,
 ) -> R<Json<Layout>> {
     let conn = app.db.lock().unwrap();
-    if get_layout(&conn, id)?.is_none() {
-        return Err(ApiError::NotFound("layout not found".into()));
+    let existing =
+        get_layout(&conn, id)?.ok_or_else(|| ApiError::NotFound("layout not found".into()))?;
+    if existing.owner_id != Some(user.id) && !user.role.can_manage_system() {
+        return Err(ApiError::Forbidden(
+            "cannot modify another user's layout".into(),
+        ));
     }
     let (name, kind, cams, kinds) = validate_layout(&conn, &req)?;
     conn.execute(
@@ -731,10 +734,14 @@ async fn delete_layout(
     Path(id): Path<i64>,
 ) -> R<StatusCode> {
     let conn = app.db.lock().unwrap();
-    let n = conn.execute("DELETE FROM layouts WHERE id = ?1", params![id])?;
-    if n == 0 {
-        return Err(ApiError::NotFound("layout not found".into()));
+    let existing =
+        get_layout(&conn, id)?.ok_or_else(|| ApiError::NotFound("layout not found".into()))?;
+    if existing.owner_id != Some(user.id) && !user.role.can_manage_system() {
+        return Err(ApiError::Forbidden(
+            "cannot delete another user's layout".into(),
+        ));
     }
+    conn.execute("DELETE FROM layouts WHERE id = ?1", params![id])?;
     log_op(
         &conn,
         &user.username,
@@ -822,10 +829,17 @@ fn default_io_kind() -> String {
 
 async fn list_io_handler(
     State(app): State<Arc<AppState>>,
-    Extension(_user): Extension<AuthUser>,
+    Extension(user): Extension<AuthUser>,
 ) -> R<Json<Vec<IoChannel>>> {
     let conn = app.db.lock().unwrap();
-    Ok(Json(list_io(&conn)?))
+    let mut rows = list_io(&conn)?;
+    if !user.role.can_manage_cameras() {
+        for r in &mut rows {
+            r.url = crate::security_ops::redact_url(&r.url);
+            r.token.clear();
+        }
+    }
+    Ok(Json(rows))
 }
 
 async fn add_io(
@@ -1476,9 +1490,20 @@ async fn onvif_register(
         .as_str()
         .ok_or_else(|| ApiError::BadGateway("ONVIF profile has no token".into()))?
         .to_string();
-    let stream_uri = onvif::get_stream_uri(&app.http, &media, &token, creds)
+    let mut stream_uri = onvif::get_stream_uri(&app.http, &media, &token, creds)
         .await
         .map_err(|e| ApiError::BadGateway(format!("ONVIF GetStreamUri failed: {e}")))?;
+    if !username.is_empty()
+        && let Ok(mut parsed) = reqwest::Url::parse(&stream_uri)
+        && matches!(parsed.scheme(), "rtsp" | "rtsps")
+        && parsed.username().is_empty()
+    {
+        let _ = parsed.set_username(&username);
+        if !password.is_empty() {
+            let _ = parsed.set_password(Some(&password));
+        }
+        stream_uri = parsed.to_string();
+    }
     let id = uuid::Uuid::new_v4().to_string();
     {
         let conn = app.db.lock().unwrap();
@@ -1496,14 +1521,7 @@ async fn onvif_register(
         };
         db::update_camera(&conn, &id, &patch)?;
         if !user.role.unrestricted_cameras() {
-            db::set_permissions(
-                &conn,
-                user.id,
-                &[db::Permission {
-                    camera_id: id.clone(),
-                    privilege: PRIV_ALL,
-                }],
-            )?;
+            db::grant_permission(&conn, user.id, &id, PRIV_ALL)?;
         }
         log_op(&conn, &user.username, "camera_add_onvif", Some(&name));
         let cam = db::get_camera(&conn, &id)?
@@ -2299,14 +2317,7 @@ async fn import_cameras(
                 };
                 db::update_camera(&conn, &id, &patch)?;
                 if !user.role.unrestricted_cameras() {
-                    db::set_permissions(
-                        &conn,
-                        user.id,
-                        &[db::Permission {
-                            camera_id: id.clone(),
-                            privilege: PRIV_ALL,
-                        }],
-                    )?;
+                    db::grant_permission(&conn, user.id, &id, PRIV_ALL)?;
                 }
                 added.push(row.name);
             }
@@ -2328,6 +2339,7 @@ async fn export_cameras(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
 ) -> R<axum::response::Response> {
+    require_cap(&user, user.role.can_manage_cameras(), "camera export")?;
     let cams = {
         let conn = app.db.lock().unwrap();
         let all = db::list_cameras(&conn)?;
@@ -3298,8 +3310,8 @@ mod tests {
         assert!(plain_vf.contains(r"\:") && !plain_vf.contains("00:00:00"));
         assert_eq!(
             plain_vf.matches(r"\:").count(),
-            3,
-            "expected escaped colons in name and HH:MM:SS timestamp: {plain_vf}"
+            4,
+            "expected escaped colons in name and localtime HH:MM:SS expression: {plain_vf}"
         );
         assert!(vf_for_camera(&test_cam(), &[], false).is_none());
     }

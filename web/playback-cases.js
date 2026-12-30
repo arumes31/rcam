@@ -1149,7 +1149,7 @@
         }),
       });
       const rec = await res.json();
-      const signedUrl = await refreshSignedUrl(rec.camera_id, null, rec.id);
+      const signedUrl = rec.media_url || await refreshSignedUrl(rec.camera_id, null, rec.id);
       pb.trimResult = { rec, signedUrl };
       renderTrimResult();
       setStatus(status, `Exported clip #${rec.id}`, 'ok');
@@ -2088,6 +2088,20 @@
     }
   }
 
+  function cleanup() {
+    stopPlaybackLoop();
+    pb.videoEls.forEach((slot) => {
+      try { slot.video.pause(); slot.video.removeAttribute('src'); slot.video.load(); } catch (e) { /* ignore */ }
+    });
+    clearStoryboards();
+    clearDetSnapshots();
+    if (modalEl) {
+      try { if (typeof modalEl.close === 'function') modalEl.close(); } catch (e) { /* ignore */ }
+      modalEl.remove();
+      modalEl = null;
+    }
+  }
+
   window.RcamPlayback = {
     init,
     loadRecordingsEnhanced,
@@ -2095,5 +2109,6 @@
     loadCasesTab,
     attachToCaseModal,
     refreshSignedUrl,
+    cleanup,
   };
 })();

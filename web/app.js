@@ -60,7 +60,7 @@ const DEFAULT_OPTICS_CAL = { exposure: 0, brightness: 100, contrast: 100, satura
 let liveEnhHandle = null;
 let camCanvasHandle = null;
 let mapCanvasHandle = null;
-let liveAudioEnabled = false;
+let liveAudioEnabled = localStorage.getItem('rcam_live_audio') === '1';
 const EVENT_LABELS = {
   motion: 'Motion',
   person: 'Person',
@@ -200,6 +200,11 @@ function showLogin() {
   if (alertTimer) { clearInterval(alertTimer); alertTimer = null; }
   if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
   if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+  if (window.RcamDash && window.RcamDash.closeProfileModal) window.RcamDash.closeProfileModal();
+  if (window.RcamPlayback && window.RcamPlayback.cleanup) window.RcamPlayback.cleanup();
+  if (liveEnhHandle && liveEnhHandle.destroy) { liveEnhHandle.destroy(); liveEnhHandle = null; }
+  if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
+  if (mapCanvasHandle && mapCanvasHandle.destroy) { mapCanvasHandle.destroy(); mapCanvasHandle = null; }
   if ($('#login-totp-wrap')) {
     $('#login-totp-wrap').classList.add('hidden');
     $('#login-totp').value = '';
@@ -549,8 +554,14 @@ const MSE_CODECS = [
   'video/mp4;codecs="hvc1.1.6.L93.B0"',
   'video/mp4',
 ];
+const MSE_AV_CODECS = [
+  'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+  'video/mp4;codecs="avc1.640028,mp4a.40.2"',
+  'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+  ...MSE_CODECS,
+];
 
-async function connectLive(video, camId, stream) {
+async function connectLive(video, camId, stream, allowAudio = liveAudioEnabled) {
   const ms = new MediaSource();
   video.src = URL.createObjectURL(ms);
   let sourceBuffer = null;
@@ -566,16 +577,22 @@ async function connectLive(video, camId, stream) {
   const isClosed = () => closed;
 
   ms.addEventListener('sourceopen', async () => {
-    for (const codec of MSE_CODECS) {
+    const codecs = allowAudio ? MSE_AV_CODECS : MSE_CODECS;
+    for (const codec of codecs) {
       if (window.MediaSource.isTypeSupported(codec)) {
         try { sourceBuffer = ms.addSourceBuffer(codec); break; } catch (e) { sourceBuffer = null; }
       }
     }
     if (!sourceBuffer) { markTileError(camId, 'codec unsupported'); stop(); return; }
+    if (allowAudio) {
+      sourceBuffer.addEventListener('error', () => {
+        if (!closed) { stop(); connectLive(video, camId, stream, false); }
+      }, { once: true });
+    }
     try {
       const qs = new URLSearchParams();
       if (stream) qs.set('stream', stream);
-      if (liveAudioEnabled) qs.set('audio', '1');
+      if (allowAudio) qs.set('audio', '1');
       const query = qs.toString();
       const res = await fetch('/api/cameras/' + camId + '/live' + (query ? '?' + query : ''), {
         headers: { Authorization: 'Bearer ' + token() },
@@ -1898,6 +1915,9 @@ function describeAction(a) {
     case 'snapshot': return `snapshot ${camName(a.camera_id)}`;
     case 'notify': return `notify${a.message ? ` "${a.message}"` : ''}`;
     case 'webhook': return `webhook ${a.url || ''}`;
+    case 'siren': return `siren ${camName(a.camera_id)} (${a.duration_seconds ?? 15}s)`;
+    case 'spotlight': return `spotlight ${camName(a.camera_id)} (${a.duration_seconds ?? 15}s)`;
+    case 'ptz_preset': return `PTZ preset #${a.preset_id ?? '?'} on ${camName(a.camera_id)}`;
     default: return a.type;
   }
 }
@@ -1962,6 +1982,12 @@ async function loadRules() {
 }
 
 function editRule(r) {
+  const needsBuilder = (r.actions || []).some((a) => ['siren', 'spotlight', 'ptz_preset'].includes(a.type));
+  if (needsBuilder && window.RcamCanvas && $('#rule-builder-mount')) {
+    window.RcamCanvas.mountRuleBuilder($('#rule-builder-mount'), r, () => loadRules());
+    $('#rule-builder-mount').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
   $('#rule-id').value = r.id;
   $('#rule-name').value = r.name;
   $('#rule-enabled').checked = r.enabled;
@@ -2851,6 +2877,9 @@ $('#live-mode').addEventListener('change', async () => {
 let editingMaskId = null;
 
 function resetManagePanel() {
+  if (camCanvasHandle && camCanvasHandle.destroy) { camCanvasHandle.destroy(); camCanvasHandle = null; }
+  if ($('#cm-canvas-editor')) $('#cm-canvas-editor').innerHTML = '';
+  if ($('#cm-hardware-host')) $('#cm-hardware-host').innerHTML = '';
   manageCamId = null;
   editingMaskId = null;
   const panel = $('#cam-manage');

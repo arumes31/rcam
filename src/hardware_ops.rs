@@ -595,14 +595,28 @@ fn merge_deterrence(
     }
 }
 
-/// Deliver a change to the device, then persist it. State stays untouched when
-/// the device cannot be reached.
+fn deterrence_lock(camera_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap()
+        .entry(camera_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Deliver a change to the device, then persist it. Serialized per camera so
+/// concurrent commands and shutdown timers cannot send conflicting states.
 async fn commit_deterrence(
     app: &AppState,
     camera_id: &str,
     req: &DeterrenceReq,
     actor: &str,
 ) -> R<DeterrenceState> {
+    let lock = deterrence_lock(camera_id);
+    let _guard = lock.lock().await;
     let (url, next) = {
         let conn = app.db.lock().unwrap();
         (
@@ -634,7 +648,6 @@ async fn commit_deterrence(
     }
     let conn = app.db.lock().unwrap();
     let mut map: HashMap<String, DeterrenceState> = db::get_json_setting(&conn, DETERRENCE_KEY)?;
-    // Merge again: another request may have been stored during the webhook call.
     let prev = map.get(camera_id).cloned().unwrap_or_default();
     let state = merge_deterrence(&prev, req, Utc::now());
     map.insert(camera_id.to_string(), state.clone());
@@ -653,6 +666,67 @@ async fn commit_deterrence(
     Ok(state)
 }
 
+fn spawn_deterrence_timer(app: Arc<AppState>, camera_id: String, until: String, wait: Duration) {
+    tokio::spawn(async move {
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let off = DeterrenceReq {
+            siren: Some(false),
+            spotlight: Some(false),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let current = {
+                let conn = app.db.lock().unwrap();
+                deterrence_for(&conn, &camera_id).unwrap_or_default()
+            };
+            // A newer request replaced this timer.
+            if current.until_at.as_deref() != Some(until.as_str()) {
+                return;
+            }
+            if commit_deterrence(&app, &camera_id, &off, "system")
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        tracing::error!(camera = %camera_id, "deterrence could not be switched off");
+    });
+}
+
+/// Reconcile persisted timed deterrence shutdowns after a restart.
+pub fn spawn_worker(app: Arc<AppState>) {
+    let entries: Vec<(String, DeterrenceState)> = {
+        let conn = app.db.lock().unwrap();
+        db::get_json_setting::<HashMap<String, DeterrenceState>>(&conn, DETERRENCE_KEY)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
+    let now = Utc::now();
+    for (camera_id, state) in entries {
+        if !state.siren && !state.spotlight {
+            continue;
+        }
+        let Some(until_s) = state.until_at else {
+            continue;
+        };
+        let Ok(until_dt) = DateTime::parse_from_rfc3339(&until_s) else {
+            continue;
+        };
+        let rem = until_dt.with_timezone(&Utc) - now;
+        let wait = if rem.num_milliseconds() <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(rem.num_milliseconds() as u64)
+        };
+        spawn_deterrence_timer(app.clone(), camera_id, until_s, wait);
+    }
+}
+
 /// Commit a change and switch siren and spotlight off when its duration ends.
 async fn apply_deterrence(
     app: Arc<AppState>,
@@ -664,34 +738,7 @@ async fn apply_deterrence(
     if let Some(secs) = req.duration_s
         && let Some(until) = state.until_at.clone()
     {
-        let camera_id = camera_id.to_string();
-        // shortcut: the timer is in memory, resume it from `until_at` at startup if restarts matter.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(secs)).await;
-            let off = DeterrenceReq {
-                siren: Some(false),
-                spotlight: Some(false),
-                ..Default::default()
-            };
-            for _ in 0..3 {
-                let current = {
-                    let conn = app.db.lock().unwrap();
-                    deterrence_for(&conn, &camera_id).unwrap_or_default()
-                };
-                // A newer request replaced this timer.
-                if current.until_at.as_deref() != Some(until.as_str()) {
-                    return;
-                }
-                if commit_deterrence(&app, &camera_id, &off, "system")
-                    .await
-                    .is_ok()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-            tracing::error!(camera = %camera_id, "deterrence could not be switched off");
-        });
+        spawn_deterrence_timer(app, camera_id.to_string(), until, Duration::from_secs(secs));
     }
     Ok(state)
 }

@@ -1249,10 +1249,11 @@ struct StreamQuery {
 }
 
 fn append_rotation_vf(vf: Option<String>, rotation_deg: u16) -> Option<String> {
-    match (vf, crate::hardware_ops::rotation_vf(rotation_deg)) {
-        (Some(base), Some(rot)) => Some(format!("{base},{rot}")),
-        (None, Some(rot)) => Some(rot.to_string()),
-        (base, None) => base,
+    // Rotate before masks/OSD so coordinates drawn on the rotated preview align.
+    match (crate::hardware_ops::rotation_vf(rotation_deg), vf) {
+        (Some(rot), Some(base)) => Some(format!("{rot},{base}")),
+        (Some(rot), None) => Some(rot.to_string()),
+        (None, base) => base,
     }
 }
 
@@ -1771,6 +1772,29 @@ async fn get_rule_handler(
         .ok_or_else(|| ApiError::NotFound("rule not found".into()))
 }
 
+fn require_rule_action_privs(
+    conn: &Connection,
+    user: &AuthUser,
+    actions: &[db::RuleAction],
+) -> ApiResult<()> {
+    for a in actions {
+        let Some(cam_id) = a.camera_id.as_deref() else {
+            continue;
+        };
+        match a.action_type.as_str() {
+            "siren" | "spotlight" => {
+                require_cap(user, user.role.can_manage_cameras(), "camera hardware")?;
+                require_camera_priv(conn, user, cam_id, PRIV_ALL)?;
+            }
+            "ptz_preset" => {
+                require_camera_priv(conn, user, cam_id, PRIV_LIVE)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn add_rule(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -1779,6 +1803,7 @@ async fn add_rule(
     require_cap(&user, user.role.can_manage_rules(), "action rules")?;
     let conn = app.db.lock().unwrap();
     let v = automation::validate_rule(&conn, &rule_input(body)).map_err(bad)?;
+    require_rule_action_privs(&conn, &user, &v.actions)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let id = db::insert_rule(
         &conn,
@@ -1808,6 +1833,7 @@ async fn update_rule_handler(
         return Err(ApiError::NotFound("rule not found".into()));
     }
     let v = automation::validate_rule(&conn, &rule_input(body)).map_err(bad)?;
+    require_rule_action_privs(&conn, &user, &v.actions)?;
     db::update_rule(
         &conn,
         id,
@@ -1901,6 +1927,10 @@ fn validate_webhook_body(name: &str, url: &str) -> ApiResult<(String, String)> {
     let url = url.trim();
     if !valid_http_url(url) {
         return Err(bad("webhook url must be an http(s) url (max 500 chars)"));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| bad("webhook url is invalid"))?;
+    if is_blocked_metadata_url(&parsed) {
+        return Err(bad("webhook url targets a blocked address"));
     }
     Ok((name.to_string(), url.to_string()))
 }
@@ -2672,6 +2702,7 @@ pub fn spawn_workers(app: Arc<AppState>, rx: mpsc::UnboundedReceiver<Trigger>) {
     crate::cam_ops::spawn_worker(app.clone());
     crate::onvif::spawn_worker(app.clone());
     crate::media_ops::spawn_worker(app.clone());
+    crate::hardware_ops::spawn_worker(app.clone());
     crate::analytics::spawn_worker(app.clone());
     crate::system_ops::spawn_workers(app.clone());
 

@@ -121,6 +121,9 @@ pub(crate) async fn file_response(
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|_| ApiError::NotFound("recording file not found".into()))?;
+    if !meta.is_file() {
+        return Err(ApiError::NotFound("recording file not found".into()));
+    }
     let len = meta.len();
     let mut file = tokio::fs::File::open(path)
         .await

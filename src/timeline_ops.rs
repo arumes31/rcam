@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::api::{ApiError, AppState, bad, log_op, require_camera_priv, require_cap};
 use crate::auth::{self, AuthUser, PRIV_ALL, PRIV_PLAYBACK};
 use crate::cam_ops::ffprobe_path_for;
-use crate::db::{self, Camera, Recording};
+use crate::db::{self, Camera};
 use crate::playback_ops::{recording_file, sha256_file, watermark_burn_filter};
 
 type R<T> = std::result::Result<T, ApiError>;
@@ -596,7 +596,7 @@ async fn trim(
     State(app): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
     Json(req): Json<TrimReq>,
-) -> R<(StatusCode, Json<Recording>)> {
+) -> R<(StatusCode, Json<Value>)> {
     require_cap(&user, user.role.can_manage_cameras(), "recordings")?;
     let start = parse_iso(&req.start_iso).ok_or_else(|| bad("start_iso must be RFC 3339"))?;
     let end = parse_iso(&req.end_iso).ok_or_else(|| bad("end_iso must be RFC 3339"))?;
@@ -727,7 +727,13 @@ async fn trim(
     );
     let rec = db::get_recording(&conn, id)?
         .ok_or_else(|| ApiError::NotFound("recording not found".into()))?;
-    Ok((StatusCode::CREATED, Json(rec)))
+    let mut out = serde_json::to_value(&rec)?;
+    let url =
+        crate::totp::media_url_for(&app.media_secret, &rec.path, Utc::now().timestamp(), 3600);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("media_url".into(), Value::String(url));
+    }
+    Ok((StatusCode::CREATED, Json(out)))
 }
 
 pub fn router() -> Router<Arc<AppState>> {

@@ -77,6 +77,12 @@
     'video/mp4;codecs="hvc1.1.6.L93.B0"',
     'video/mp4',
   ];
+  const MSE_AV_CODECS = [
+    'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+    'video/mp4;codecs="avc1.640028,mp4a.40.2"',
+    'video/mp4;codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+    ...MSE_CODECS,
+  ];
 
   // ---- small helpers using app.js globals when present ----
 
@@ -1424,8 +1430,8 @@
           hidePopup();
           renderFovBar();
           draw();
-          notifyStatus(st, 'Pin deleted', 'ok');
-        } catch (e) { notifyStatus(st, e.message, 'err'); }
+          setFpStatus('Pin deleted', 'ok');
+        } catch (e) { setFpStatus(e.message, 'err'); }
       });
     }
 
@@ -1504,7 +1510,9 @@
       }
     }
 
+    let floorImgSeq = 0;
     async function loadFloorImage(floor) {
+      const seq = ++floorImgSeq;
       if (state.floorImgUrl) { URL.revokeObjectURL(state.floorImgUrl); state.floorImgUrl = ''; }
       state.floorImg = null;
       const src = floor ? safeUrl(floor.image_url) : '';
@@ -1514,15 +1522,16 @@
         if (src.startsWith('/api/')) {
           const blob = await fetchBlob(src);
           finalSrc = URL.createObjectURL(blob);
+          if (state.destroyed || seq !== floorImgSeq) { URL.revokeObjectURL(finalSrc); return; }
           state.floorImgUrl = finalSrc;
         }
+        if (state.destroyed || seq !== floorImgSeq) return;
         const img = new Image();
-        img.onload = () => { if (!state.destroyed) { state.floorImg = img; draw(); } };
-        img.onerror = () => { if (!state.destroyed) { state.floorImg = null; draw(); } };
+        img.onload = () => { if (!state.destroyed && seq === floorImgSeq) { state.floorImg = img; draw(); } };
+        img.onerror = () => { if (!state.destroyed && seq === floorImgSeq) { state.floorImg = null; draw(); } };
         img.src = finalSrc;
       } catch (_) {
-        state.floorImg = null;
-        draw();
+        if (seq === floorImgSeq) { state.floorImg = null; draw(); }
       }
     }
 
@@ -1818,7 +1827,9 @@
     let recStream = null;
     let remoteModal = null;
     let remoteAbort = null;
+    let remoteObjUrl = '';
     let dragCam = null;
+    let mo = null;
 
     function applyFit() {
       gridEl.classList.toggle('rc-live-fit-cover', fit === 'cover');
@@ -1829,15 +1840,22 @@
       const order = readJsonLS(LS_LIVE_ORDER, []);
       if (Array.isArray(order) && order.length) {
         const tiles = [...gridEl.querySelectorAll('.tile[data-cam]')];
-        const map = new Map(tiles.map((t) => [t.dataset.cam, t]));
-        const frag = document.createDocumentFragment();
-        for (const id of order) {
-          const t = map.get(id);
-          if (t) { frag.appendChild(t); map.delete(id); }
-        }
-        for (const t of map.values()) frag.appendChild(t);
         if (tiles.length && gridEl.children.length === tiles.length) {
-          gridEl.appendChild(frag);
+          const map = new Map(tiles.map((t) => [t.dataset.cam, t]));
+          const desired = [];
+          for (const id of order) {
+            const t = map.get(id);
+            if (t) { desired.push(t); map.delete(id); }
+          }
+          for (const t of map.values()) desired.push(t);
+          const changed = desired.some((t, i) => t !== gridEl.children[i]);
+          if (changed) {
+            if (mo) mo.disconnect();
+            const frag = document.createDocumentFragment();
+            for (const t of desired) frag.appendChild(t);
+            gridEl.appendChild(frag);
+            if (mo) mo.observe(gridEl, { childList: true });
+          }
         }
       }
       gridEl.querySelectorAll('.tile[data-cam]').forEach((tile) => {
@@ -2054,17 +2072,24 @@
         callApi(`/api/cameras/${encodeURIComponent(id)}/ptz/stop`, { method: 'POST' }).catch(() => {});
       };
       const bindHold = (btn, payload) => {
+        let moving = false;
+        const stopIfMoving = () => {
+          if (!moving) return;
+          moving = false;
+          stopPtz();
+        };
         btn.addEventListener('pointerdown', (ev) => {
           ev.preventDefault();
           const id = getCamId();
           if (!id) { notifyStatus(ptzSt, 'Select a camera first', 'err'); return; }
+          moving = true;
           callApi(`/api/cameras/${encodeURIComponent(id)}/ptz/move`, {
             method: 'POST', body: JSON.stringify(payload),
-          }).catch((e) => notifyStatus(ptzSt, e.message, 'err'));
+          }).catch((e) => { moving = false; notifyStatus(ptzSt, e.message, 'err'); });
         });
-        btn.addEventListener('pointerup', stopPtz);
-        btn.addEventListener('pointerleave', stopPtz);
-        btn.addEventListener('pointercancel', stopPtz);
+        btn.addEventListener('pointerup', stopIfMoving);
+        btn.addEventListener('pointerleave', stopIfMoving);
+        btn.addEventListener('pointercancel', stopIfMoving);
       };
       ptzDock.querySelectorAll('.rc-ptz-mv').forEach((btn) => {
         bindHold(btn, { pan: Number(btn.dataset.pan), tilt: Number(btn.dataset.tilt), zoom: 0 });
@@ -2098,6 +2123,7 @@
     // multi-site camera picker + authenticated MSE preview modal (no bearer token in URLs)
     function closeRemoteModal() {
       if (remoteAbort) { remoteAbort.abort(); remoteAbort = null; }
+      if (remoteObjUrl) { URL.revokeObjectURL(remoteObjUrl); remoteObjUrl = ''; }
       if (remoteModal) {
         const v = remoteModal.querySelector('video');
         if (v) { try { v.src = ''; } catch (_) {} }
@@ -2133,12 +2159,14 @@
       }
       const ms = new MediaSource();
       const objUrl = URL.createObjectURL(ms);
+      remoteObjUrl = objUrl;
       video.src = objUrl;
       const ctrl = new AbortController();
       remoteAbort = ctrl;
       ms.addEventListener('sourceopen', async () => {
         let sb = null;
-        for (const codec of MSE_CODECS) {
+        const codecs = audioOn ? MSE_AV_CODECS : MSE_CODECS;
+        for (const codec of codecs) {
           if (MediaSource.isTypeSupported(codec)) {
             try { sb = ms.addSourceBuffer(codec); break; } catch (_) {}
           }
@@ -2156,15 +2184,31 @@
           while (!ctrl.signal.aborted) {
             const { done, value } = await reader.read();
             if (done || ctrl.signal.aborted || ms.readyState !== 'open') break;
+            while (!ctrl.signal.aborted && sb.buffered.length &&
+                   sb.buffered.end(sb.buffered.length - 1) - video.currentTime > 3) {
+              await new Promise((r) => setTimeout(r, 200));
+            }
             if (sb.updating) await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
             if (ctrl.signal.aborted || ms.readyState !== 'open') break;
-            sb.appendBuffer(value);
+            try {
+              sb.appendBuffer(value);
+            } catch (err) {
+              if (err && err.name === 'QuotaExceededError' && sb.buffered.length) {
+                const start = sb.buffered.start(0);
+                const end = Math.max(start + 1, video.currentTime - 2);
+                sb.remove(start, end);
+                await new Promise((r) => sb.addEventListener('updateend', r, { once: true }));
+                if (!ctrl.signal.aborted && ms.readyState === 'open') sb.appendBuffer(value);
+              } else {
+                throw err;
+              }
+            }
           }
           if (!ctrl.signal.aborted && ms.readyState === 'open') ms.endOfStream();
         } catch (e) {
           if (e.name !== 'AbortError') notifyStatus(st, e.message, 'err');
         } finally {
-          URL.revokeObjectURL(objUrl);
+          if (remoteObjUrl === objUrl) { URL.revokeObjectURL(objUrl); remoteObjUrl = ''; }
         }
       });
     }
@@ -2222,7 +2266,7 @@
       }
     });
 
-    const mo = typeof MutationObserver === 'function'
+    mo = typeof MutationObserver === 'function'
       ? new MutationObserver(() => applyOrderAndDrag())
       : null;
     if (mo) mo.observe(gridEl, { childList: true });

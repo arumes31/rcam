@@ -502,9 +502,15 @@ pub async fn dispatch(app: &Arc<AppState>, channels: &[String], payload: Notific
             "timestamp": db::now(),
         });
         for hook in webhooks.into_iter().filter(|w| w.enabled) {
+            if let Ok(parsed) = reqwest::Url::parse(&hook.url)
+                && crate::api::is_blocked_metadata_url(&parsed)
+            {
+                tracing::warn!(webhook = %hook.name, "skipped blocked webhook address");
+                continue;
+            }
             let formatted =
                 crate::integrations::format_webhook_payload(&hook.preset, &hook_payload);
-            if let Err(e) = send_webhook(&app.http, &hook.url, &formatted).await {
+            if let Err(e) = send_webhook(&app.http_no_redirect, &hook.url, &formatted).await {
                 tracing::warn!(webhook = %hook.name, "webhook notification failed: {e}");
                 log_system(
                     app,

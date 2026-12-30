@@ -156,7 +156,7 @@ Full endpoint list, external detector JSON contract, and module tree live in [do
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-node --check web/app.js web/sw.js web/dashboard-account.js web/playback-cases.js web/canvas-editors.js
+for f in web/*.js; do node --check "$f"; done
 ```
 
 ## Security

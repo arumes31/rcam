@@ -60,7 +60,7 @@ services:
     ports:
       - "8080:8080"                      # web UI & REST API
     environment:
-      RCAM_ADMIN_PASSWORD: ${RCAM_ADMIN_PASSWORD:?set RCAM_ADMIN_PASSWORD} # first boot only
+      RCAM_ADMIN_PASSWORD: ${RCAM_ADMIN_PASSWORD:-} # required by rcam only on first boot
     volumes:
       - ./data:/data                     # SQLite DB, recordings, snapshots
     restart: unless-stopped
@@ -84,11 +84,13 @@ Published for **`linux/amd64`** and **`linux/arm64`** on GHCR (`:latest`, `:v0.1
 docker run -d \
   --name rcam \
   -p 8080:8080 \
-  -e RCAM_ADMIN_PASSWORD="${RCAM_ADMIN_PASSWORD:?set RCAM_ADMIN_PASSWORD}" \
+  -e RCAM_ADMIN_PASSWORD="${RCAM_ADMIN_PASSWORD:-}" \
   -v rcam-data:/data \
   --restart unless-stopped \
   ghcr.io/arumes31/rcam:latest
 ```
+
+Set an explicit, unique password for the first startup. After initialization, you can unset `RCAM_ADMIN_PASSWORD` (or remove `admin_password` from a mounted TOML file) and recreate the container with the same data volume. Keep the rest of the configuration unchanged. A new empty database still requires a password; rotate any previously used default password in the Users tab.
 
 To pin a specific release tag, replace `:latest` with `:v0.1.0` (or `:0.1.0`).
 

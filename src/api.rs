@@ -3053,11 +3053,22 @@ mod tests {
     async fn bootstrap_requires_explicit_password_and_existing_install_restarts() {
         let dir =
             std::env::temp_dir().join(format!("rcam-bootstrap-test-{}", uuid::Uuid::new_v4()));
-        let mut cfg: Config = toml::from_str("admin_password = \"\"").unwrap();
-        cfg.data_dir = dir.clone();
-        assert!(AppState::new(cfg.clone()).is_err());
-        cfg.admin_password = "long-unique-test-password".into();
-        let (app, rx) = AppState::new(cfg.clone()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        let config_text = format!(
+            "data_dir = {}\nretention_days = 11\n",
+            toml::Value::String(dir.to_string_lossy().into_owned())
+        );
+        std::fs::write(&config_path, &config_text).unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        assert!(cfg.admin_password.is_empty());
+        assert!(AppState::new(cfg).is_err());
+        std::fs::write(
+            &config_path,
+            format!("{config_text}admin_password = \"long-unique-test-password\"\n"),
+        )
+        .unwrap();
+        let (app, rx) = AppState::new(Config::load(&config_path).unwrap()).unwrap();
         assert_eq!(db::count_users(&app.db.lock().unwrap()).unwrap(), 1);
         let original_hash = db::get_user_by_username(&app.db.lock().unwrap(), "admin")
             .unwrap()
@@ -3065,7 +3076,11 @@ mod tests {
             .password_hash;
         drop(rx);
         drop(app);
-        cfg.admin_password.clear();
+        std::fs::write(&config_path, &config_text).unwrap();
+        let cfg = Config::load(&config_path).unwrap();
+        assert!(cfg.admin_password.is_empty());
+        assert_eq!(cfg.retention_days, 11);
+        assert_eq!(cfg.data_dir, dir);
         let (app, rx) = AppState::new(cfg).unwrap();
         assert_eq!(db::count_users(&app.db.lock().unwrap()).unwrap(), 1);
         let restarted_hash = db::get_user_by_username(&app.db.lock().unwrap(), "admin")
@@ -3076,6 +3091,10 @@ mod tests {
             original_hash == restarted_hash,
             "stored password must not change"
         );
+        assert!(auth::verify_password(
+            "long-unique-test-password",
+            &restarted_hash
+        ));
         drop(rx);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

@@ -14,6 +14,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Bootstrap password for the initial `admin` user (only used while the
     /// users table is empty; change it from the Users tab afterwards).
+    #[serde(default)]
     pub admin_password: String,
     /// ffmpeg binary used for ingest, remux and snapshots.
     #[serde(default = "default_ffmpeg")]

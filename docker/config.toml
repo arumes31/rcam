@@ -1,7 +1,7 @@
 # Config used inside the Docker container (mounted by docker-compose.yml).
 listen = "0.0.0.0:8080"
 data_dir = "/data"
-admin_password = "admin"
+admin_password = "" # Required on first startup; set a unique password.
 ffmpeg_path = "ffmpeg"
 segment_seconds = 300
 scan_interval_seconds = 10

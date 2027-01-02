@@ -1628,7 +1628,8 @@ mod tests {
 
     fn test_app() -> TestApp {
         let dir = std::env::temp_dir().join(format!("rcam-forensics-{}", uuid::Uuid::new_v4()));
-        let mut cfg: crate::config::Config = toml::from_str("admin_password = \"x\"").unwrap();
+        let mut cfg: crate::config::Config =
+            toml::from_str("admin_password = \"test-bootstrap-password\"").unwrap();
         cfg.data_dir = dir.clone();
         let (app, _rx) = AppState::new(cfg).unwrap();
         {

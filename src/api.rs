@@ -60,6 +60,7 @@ impl AppState {
         let conn = db::open(&cfg.data_dir.join("rcam.db"))?;
         // Bootstrap the first admin from config only while no users exist.
         if db::count_users(&conn)? == 0 {
+            cfg.validate_bootstrap_password()?;
             let hash = hash_password(&cfg.admin_password)?;
             db::insert_user(&conn, "admin", &hash, "admin", true)?;
         }
@@ -3046,6 +3047,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_requires_explicit_password_and_existing_install_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("rcam-bootstrap-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg: Config = toml::from_str("admin_password = \"\"").unwrap();
+        cfg.data_dir = dir.clone();
+        assert!(AppState::new(cfg.clone()).is_err());
+        cfg.admin_password = "long-unique-test-password".into();
+        let (app, rx) = AppState::new(cfg.clone()).unwrap();
+        assert_eq!(db::count_users(&app.db.lock().unwrap()).unwrap(), 1);
+        let original_hash = db::get_user_by_username(&app.db.lock().unwrap(), "admin")
+            .unwrap()
+            .unwrap()
+            .password_hash;
+        drop(rx);
+        drop(app);
+        cfg.admin_password.clear();
+        let (app, rx) = AppState::new(cfg).unwrap();
+        assert_eq!(db::count_users(&app.db.lock().unwrap()).unwrap(), 1);
+        let restarted_hash = db::get_user_by_username(&app.db.lock().unwrap(), "admin")
+            .unwrap()
+            .unwrap()
+            .password_hash;
+        assert!(
+            original_hash == restarted_hash,
+            "stored password must not change"
+        );
+        drop(rx);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_app() -> TestApp {

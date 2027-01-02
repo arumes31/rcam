@@ -923,7 +923,8 @@ mod tests {
     #[tokio::test]
     async fn endpoints_validate_and_filter() {
         let dir = std::env::temp_dir().join(format!("rcam-timeline-{}", uuid::Uuid::new_v4()));
-        let mut cfg: crate::config::Config = toml::from_str("admin_password = \"x\"").unwrap();
+        let mut cfg: crate::config::Config =
+            toml::from_str("admin_password = \"test-bootstrap-password\"").unwrap();
         cfg.data_dir = dir.clone();
         let (app, _rx) = AppState::new(cfg).unwrap();
         let mgr = {

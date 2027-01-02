@@ -66,10 +66,12 @@ services:
     restart: unless-stopped
 ```
 
-Set `RCAM_ADMIN_PASSWORD` in your environment or `.env` file, save as `compose.yaml` (or use the repo's [docker-compose.yml](docker-compose.yml), which mounts `./docker/config.toml` and takes precedence over `RCAM_ADMIN_PASSWORD`), and run:
+Set `RCAM_ADMIN_PASSWORD` in your environment or `.env` file, save as `compose.yaml` (or use the repo's [docker-compose.yml](docker-compose.yml), which mounts `./docker/config.toml`; edit its `admin_password` instead of setting the environment variable), and run:
 
 ```bash
-export RCAM_ADMIN_PASSWORD="your-strong-password"
+read -rsp 'Initial administrator password: ' RCAM_ADMIN_PASSWORD
+echo
+export RCAM_ADMIN_PASSWORD
 docker compose up -d
 # open http://localhost:8080
 ```
@@ -82,7 +84,7 @@ Published for **`linux/amd64`** and **`linux/arm64`** on GHCR (`:latest`, `:v0.1
 docker run -d \
   --name rcam \
   -p 8080:8080 \
-  -e RCAM_ADMIN_PASSWORD="your-strong-password" \
+  -e RCAM_ADMIN_PASSWORD="${RCAM_ADMIN_PASSWORD:?set RCAM_ADMIN_PASSWORD}" \
   -v rcam-data:/data \
   --restart unless-stopped \
   ghcr.io/arumes31/rcam:latest
@@ -110,7 +112,7 @@ cargo run --release
 | Env Variable | Default | Purpose |
 |--------------|---------|---------|
 | `RCAM_CONFIG` | `./config.toml` | Path to optional TOML config file (falls back to defaults if absent) |
-| `RCAM_ADMIN_PASSWORD` | `admin` | Initial `admin` password when no `config.toml` exists and `users` is empty |
+| `RCAM_ADMIN_PASSWORD` | Required on first startup without a config file | Initial `admin` password when the users table is empty; use a unique 8–200-character password |
 | `RUST_LOG` | `rcam=info,tower_http=warn` | Log filter (e.g. `rcam=debug,info`) |
 
 <details>
@@ -121,7 +123,7 @@ Mount a custom file at `/etc/rcam/config.toml` and pass `-e RCAM_CONFIG=/etc/rca
 ```toml
 listen = "0.0.0.0:8080"
 data_dir = "/data"
-admin_password = "change-me"
+admin_password = "" # Set a unique 8–200-character password before first startup
 ffmpeg_path = "ffmpeg"
 segment_seconds = 300
 scan_interval_seconds = 10

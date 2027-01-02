@@ -14,8 +14,8 @@ Include reproduction steps, affected endpoint/configuration, and impact if known
 
 ## Deployment Hardening Notes
 
-- Set a strong `RCAM_ADMIN_PASSWORD` (or `admin_password` in `config.toml`) and rotate it after first login.
+- Set a unique `RCAM_ADMIN_PASSWORD` (or `admin_password` in `config.toml`) before initializing a new database. First startup refuses empty and documented placeholder passwords; existing users retain their stored passwords. Rotate any previously used default password immediately.
 - Terminate TLS at a reverse proxy (Caddy, Traefik, nginx) when exposing `rcam` outside a trusted LAN.
-- Note that `/recordings/*` static segment files are currently unauthenticated; protect them at the reverse proxy or network layer.
+- By default, `/recordings/*` requires bearer authentication or an expiring signed URL. Keep `public_recordings` disabled unless access is deliberately restricted to a trusted network.
 - Enable Dual Authorization (`System → Dual authorization`) for sensitive actions such as camera/recording deletion, user changes, and config edits.
 - Keep `ffmpeg`, `ffprobe`, and container base images updated via Dependabot / container rebuilds.

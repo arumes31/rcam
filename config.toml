@@ -3,7 +3,7 @@ listen = "0.0.0.0:8080"
 data_dir = "./data"
 
 # CHANGE THIS. Also settable via RCAM_ADMIN_PASSWORD env when no config file exists.
-admin_password = "admin"
+admin_password = "" # Required on first startup; set a unique password.
 
 ffmpeg_path = "ffmpeg"
 

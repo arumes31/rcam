@@ -5,7 +5,7 @@
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RCAM_CONFIG` | `./config.toml` | Path to the TOML configuration file. If missing, defaults are used. |
-| `RCAM_ADMIN_PASSWORD` | `admin` | Bootstrap password for the initial `admin` user when `config.toml` does not exist and the `users` table is empty. |
+| `RCAM_ADMIN_PASSWORD` | Unset | Initial `admin` password when no TOML config file exists and the `users` table is empty; required on first startup only. |
 | `RUST_LOG` | `rcam=info,tower_http=warn` | `tracing-subscriber` log filter (e.g. `rcam=debug,info`). |
 
 ## `config.toml` Keys
@@ -14,7 +14,7 @@
 |-----|---------|-------------|
 | `listen` | `0.0.0.0:8080` | HTTP bind address |
 | `data_dir` | `./data` | Root directory for SQLite DB, recordings, snapshots, prebuffer, and time-lapse frames |
-| `admin_password` | — | **Required** when loading a TOML file; bootstraps the first `admin` user while `users` is empty |
+| `admin_password` | Empty | Required on first startup when the `users` table is empty; may be omitted on subsequent starts. |
 | `ffmpeg_path` | `ffmpeg` | Path to `ffmpeg` (`ffprobe` is resolved alongside it for Optical Diag) |
 | `segment_seconds` | `300` | Default recording segment length in seconds (`>= 5`) |
 | `scan_interval_seconds` | `10` | Filesystem segment index frequency in seconds |
@@ -25,6 +25,8 @@
 | `post_record_seconds` | `10` | Motion post-record tail in seconds (`5..=300`) |
 | `public_recordings` | `false` | When `false`, `/recordings/*` requires Bearer (`PRIV_PLAYBACK`) or HMAC-SHA256 signed URL (`?exp=&sig=`) |
 | `trusted_proxies` | `[]` | List of IP addresses or CIDRs whose `X-Forwarded-For` header is trusted for client IP resolution (used by IP rules and login lockouts) |
+
+Use a unique 8–200-character initial password, not a documented placeholder. A new empty database refuses to initialize without one. After initialization, the stored account is used instead: unset the environment variable or remove only the `admin_password` key, preserving the existing data volume and other settings. Rotate any previously used default password via the Users tab.
 
 ## Scoped API Keys & Security Controls
 

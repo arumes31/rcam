@@ -1988,7 +1988,8 @@ mod tests {
 
     fn test_app_with(ffmpeg: Option<&str>) -> TestApp {
         let dir = std::env::temp_dir().join(format!("rcam-live-test-{}", uuid::Uuid::new_v4()));
-        let mut cfg: crate::config::Config = toml::from_str("admin_password = \"x\"").unwrap();
+        let mut cfg: crate::config::Config =
+            toml::from_str("admin_password = \"test-bootstrap-password\"").unwrap();
         cfg.data_dir = dir.clone();
         cfg.ffmpeg_path = ffmpeg.unwrap_or("rcam-test-no-such-ffmpeg").into();
         let (app, _rx) = AppState::new(cfg).unwrap();

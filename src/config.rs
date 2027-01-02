@@ -14,6 +14,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Bootstrap password for the initial `admin` user (only used while the
     /// users table is empty; change it from the Users tab afterwards).
+    #[serde(default)]
     pub admin_password: String,
     /// ffmpeg binary used for ingest, remux and snapshots.
     #[serde(default = "default_ffmpeg")]
@@ -76,8 +77,8 @@ fn default_post_record() -> u64 {
 }
 
 impl Config {
-    /// Load from `path`; if the file does not exist, use defaults (plus an
-    /// admin password from `RCAM_ADMIN_PASSWORD` or "admin").
+    /// Load from `path`; without a file, use defaults and the explicit
+    /// `RCAM_ADMIN_PASSWORD` value, if supplied.
     pub fn load(path: &Path) -> Result<Config> {
         let cfg: Config = if path.exists() {
             let text = std::fs::read_to_string(path)
@@ -85,20 +86,15 @@ impl Config {
             toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?
         } else {
             tracing::warn!("no config at {}; using defaults", path.display());
-            toml::from_str(&format!(
-                "admin_password = \"{}\"",
-                std::env::var("RCAM_ADMIN_PASSWORD").unwrap_or_else(|_| "admin".into())
-            ))?
+            let mut cfg: Config = toml::from_str("admin_password = \"\"")?;
+            cfg.admin_password = std::env::var("RCAM_ADMIN_PASSWORD").unwrap_or_default();
+            cfg
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self.admin_password.is_empty(),
-            "admin_password must not be empty"
-        );
         for p in &self.trusted_proxies {
             crate::security_ops::Cidr::parse(p)
                 .map_err(|e| anyhow::anyhow!("trusted_proxies: {e}"))?;
@@ -111,6 +107,22 @@ impl Config {
         anyhow::ensure!(
             (5..=300).contains(&self.post_record_seconds),
             "post_record_seconds must be 5..=300"
+        );
+        Ok(())
+    }
+
+    /// Validate only when the database has no users. Existing installations
+    /// must keep using their stored password after the bootstrap secret is removed.
+    pub fn validate_bootstrap_password(&self) -> Result<()> {
+        let password = &self.admin_password;
+        anyhow::ensure!(
+            (8..=200).contains(&password.chars().count())
+                && !password.trim().is_empty()
+                && !matches!(
+                    password.trim().to_ascii_lowercase().as_str(),
+                    "admin" | "change-me" | "your-strong-password"
+                ),
+            "initial admin password must be explicitly set to 8..=200 characters, not a documented placeholder"
         );
         Ok(())
     }
@@ -157,9 +169,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_password_rejected() {
-        let mut c: Config = toml::from_str("admin_password = \"x\"").unwrap();
-        c.admin_password.clear();
-        assert!(c.validate().is_err());
+    fn bootstrap_password_requires_explicit_non_placeholder() {
+        let mut c: Config = toml::from_str("admin_password = \"\"").unwrap();
+        for password in [
+            "",
+            "admin",
+            "change-me",
+            "your-strong-password",
+            "short",
+            "        ",
+        ] {
+            c.admin_password = password.into();
+            assert!(c.validate_bootstrap_password().is_err());
+        }
+        c.admin_password = "long-unique-test-password".into();
+        assert!(c.validate_bootstrap_password().is_ok());
     }
 }
